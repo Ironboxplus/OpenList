@@ -304,4 +304,5 @@ const (
 	ThumbnailBaseURLKey
 	// SessionIDKey holds the session ID (jti) of the JWT that authenticated the request.
 	SessionIDKey
+	RemovePermanentlyKey
 )
