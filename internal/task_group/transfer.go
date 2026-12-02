@@ -26,6 +26,13 @@ type DstPathToHook string
 type OnDone func(ctx context.Context)
 
 func HookAndRemove(ctx context.Context, dstPath string, payloads ...any) {
+	defer func() {
+		for _, payload := range payloads {
+			if done, ok := payload.(OnDone); ok {
+				done(ctx)
+			}
+		}
+	}()
 	dstStorage, dstActualPath, err := op.GetStorageAndActualPath(dstPath)
 	if err != nil {
 		log.Error(errors.WithMessage(err, "failed get dst storage"))

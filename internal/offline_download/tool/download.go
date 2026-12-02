@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"context"
 	"fmt"
 	"path"
 	"time"
@@ -183,10 +184,20 @@ func (t *DownloadTask) Transfer() error {
 	if toolName == "115 Cloud" || toolName == "115 Open" || toolName == "123 Open" || toolName == "123Pan" || toolName == "PikPak" || toolName == "Thunder" || toolName == "ThunderX" || toolName == "ThunderBrowser" || toolName == "GuangYaPan" {
 		// 如果不是直接下载到目标路径，则进行转存
 		if t.TempDir != t.DstDirPath {
-			return transferObj(t.Ctx(), t.TempDir, t.DstDirPath, t.DeletePolicy)
+			return t.transferThen(func() error {
+				return transferObj(t.Ctx(), t.TempDir, t.DstDirPath, t.DeletePolicy)
+			})
 		}
+		// downloaded into the target itself: nothing to move, the files are there
+		t.downloaded(context.WithoutCancel(t.Ctx()))
 		return nil
 	}
+	return t.transferThen(t.queueTransfers)
+}
+
+// queueTransfers queues the transfers of the files the tool downloaded to the
+// local TempDir (or, for a streamed upload, of the URL) into DstDirPath.
+func (t *DownloadTask) queueTransfers() error {
 	if t.DeletePolicy == UploadDownloadStream {
 		dstStorage, dstDirActualPath, err := op.GetStorageAndActualPath(t.DstDirPath)
 		if err != nil {

@@ -336,6 +336,7 @@ func admin(g *gin.RouterGroup) {
 	mediaAdmin.POST("/items/update", handles.UpdateMediaItemAdmin)
 	mediaAdmin.POST("/items/delete", handles.DeleteMediaItemAdmin)
 	mediaAdmin.POST("/scan/start", handles.StartMediaScan)
+	mediaAdmin.POST("/scan/path", handles.StartMediaPathScan)
 	mediaAdmin.GET("/scan/progress", handles.GetMediaScanProgress)
 	mediaAdmin.POST("/scrape/start", handles.StartMediaScrape)
 	mediaAdmin.GET("/scrape/stats", handles.GetMediaScrapeStats)

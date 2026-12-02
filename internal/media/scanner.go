@@ -74,6 +74,7 @@ func GetProgress(mediaType model.MediaType) model.MediaScanProgress {
 	if !ok {
 		return model.MediaScanProgress{MediaType: mediaType}
 	}
+	jobs := ScanJobs(mediaType)
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return model.MediaScanProgress{
@@ -83,6 +84,7 @@ func GetProgress(mediaType model.MediaType) model.MediaScanProgress {
 		Done:      p.Done,
 		Message:   p.Message,
 		Error:     p.Error,
+		Jobs:      jobs,
 	}
 }
 
@@ -111,6 +113,7 @@ func ScanMedia(cfg *model.MediaConfig) {
 			p.Running = false
 			p.mu.Unlock()
 		}()
+		defer lockScans(cfg.MediaType)()
 
 		// 获取该媒体类型下所有扫描路径
 		scanPaths, err := db.ListMediaScanPaths(cfg.MediaType)
@@ -188,6 +191,7 @@ func ScanMediaPath(sp *model.MediaScanPath) {
 			p.Running = false
 			p.mu.Unlock()
 		}()
+		defer lockScans(sp.MediaType)()
 
 		if err := doScanPath(sp, p); err != nil {
 			p.mu.Lock()
@@ -219,10 +223,9 @@ func doScanPath(sp *model.MediaScanPath, p *ScanProgress) error {
 
 	// 收集所有待处理路径（VFS 虚拟路径）
 	var targets []string
-	// produced: the rows this scan wrote; failed: paths where something went wrong,
-	// under which nothing is pruned (see db.PruneMediaItems)
+	// failed: paths where something went wrong, under which nothing is pruned
+	// (see db.PruneMediaItems)
 	var failed []string
-	produced := map[uint]bool{}
 
 	ctx := context.Background()
 
@@ -258,8 +261,43 @@ func doScanPath(sp *model.MediaScanPath, p *ScanProgress) error {
 		return doScanMusicByAlbum(ctx, targets, sp, p)
 	}
 
-	// A video collection is followed into its works, so the queue can grow.
-	depth := map[string]int{}
+	res := scanTargets(ctx, sp, targets, map[string]int{}, p)
+	failed = append(failed, res.failed...)
+	// The scan finished: what it did not produce is gone from the library. A
+	// failed root returned above, and a failed subtree is in failed.
+	if sp.MediaType == model.MediaTypeVideo && sp.ID != 0 {
+		n, err := db.PruneMediaItems(sp.ID, res.produced, failed)
+		switch {
+		case err != nil:
+			log.Warnf("media scan [%s]: pruning failed: %v", sp.Path, err)
+		case n > 0:
+			log.Infof("media scan [%s]: %d rows no longer produced were removed", sp.Path, n)
+		}
+		ConsolidateVideoFolders(ctx, parentDirs(res.queue))
+	}
+	return nil
+}
+
+// targetScan is what scanTargets did.
+type targetScan struct {
+	produced map[uint]bool // the rows written
+	saved    []uint        // the same, in the order they were written
+	// failed are the paths where a read or a save went wrong: their verdict
+	// is not trusted, and a full scan prunes nothing under them.
+	failed []string
+	// unread are the targets that could not be read at all, with the error.
+	unread map[string]error
+	queue  []string // every target read: the given ones and the works of the collections among them
+}
+
+// scanTargets identifies and stores the targets of a scan of sp (any type but
+// music). depth gives, for a target that is a member of a collection, how far
+// below the scan's own targets it is (none: 0); the works inside a video
+// collection are followed into, so the queue can grow. A full scan and an
+// incremental one read their targets the same way.
+func scanTargets(ctx context.Context, sp *model.MediaScanPath, targets []string, depth map[string]int, p *ScanProgress) targetScan {
+	res := targetScan{produced: map[uint]bool{}, unread: map[string]error{}}
+	var failed []string
 	queue := targets
 	for i := 0; i < len(queue); i++ {
 		target := queue[i]
@@ -267,6 +305,7 @@ func doScanPath(sp *model.MediaScanPath, p *ScanProgress) error {
 		if err != nil {
 			log.Warnf("build media item error [%s]: %v", target, err)
 			failed = append(failed, target)
+			res.unread[target] = err
 			continue
 		}
 
@@ -343,7 +382,8 @@ func doScanPath(sp *model.MediaScanPath, p *ScanProgress) error {
 			p.Skipped++
 			p.mu.Unlock()
 		} else {
-			produced[item.ID] = true
+			res.produced[item.ID] = true
+			res.saved = append(res.saved, item.ID)
 			if trusted && sp.MediaType == model.MediaTypeVideo && sidecarVideos != nil {
 				recordSidecars(ctx, item, sidecarVideos, listEntries)
 			}
@@ -361,24 +401,19 @@ func doScanPath(sp *model.MediaScanPath, p *ScanProgress) error {
 		p.Message = "已扫描: " + stdpath.Base(target)
 		p.mu.Unlock()
 	}
-	// The scan finished: what it did not produce is gone from the library. A
-	// failed root returned above, and a failed subtree is in failed.
-	if sp.MediaType == model.MediaTypeVideo && sp.ID != 0 {
-		n, err := db.PruneMediaItems(sp.ID, produced, failed)
-		switch {
-		case err != nil:
-			log.Warnf("media scan [%s]: pruning failed: %v", sp.Path, err)
-		case n > 0:
-			log.Infof("media scan [%s]: %d rows no longer produced were removed", sp.Path, n)
-		}
-		// releases of one film side by side are its versions (see ConsolidateVideoFolders)
-		folders := make([]string, 0, len(queue))
-		for _, t := range queue {
-			folders = append(folders, stdpath.Dir(t))
-		}
-		ConsolidateVideoFolders(ctx, folders)
+	res.failed = failed
+	res.queue = queue
+	return res
+}
+
+// parentDirs are the folders the targets sit in: where releases of one film
+// side by side become its versions (see ConsolidateVideoFolders).
+func parentDirs(targets []string) []string {
+	folders := make([]string, 0, len(targets))
+	for _, t := range targets {
+		folders = append(folders, stdpath.Dir(t))
 	}
-	return nil
+	return folders
 }
 
 // doScanMusicByAlbum 音乐扫描

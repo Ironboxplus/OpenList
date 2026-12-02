@@ -1,6 +1,7 @@
 package bootstrap
 
 import (
+	"github.com/OpenListTeam/OpenList/v4/internal/media"
 	"github.com/OpenListTeam/OpenList/v4/internal/offline_download/tool"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 )
@@ -14,4 +15,6 @@ func InitOfflineDownloadTools() {
 			utils.Log.Infof("init offline download tool %s success: %s", k, res)
 		}
 	}
+	// a finished download that landed in a video library is added to it
+	tool.RegisterDownloadedHook(media.QueueDownloadScan)
 }

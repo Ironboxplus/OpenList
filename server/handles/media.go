@@ -455,6 +455,42 @@ func StartMediaScan(c *gin.Context) {
 	common.SuccessResp(c)
 }
 
+// ScanMediaPathReq asks for an incremental scan of one folder of a video library.
+type ScanMediaPathReq struct {
+	Path string `json:"path" binding:"required"` // VFS path
+}
+
+// StartMediaPathScan queues an incremental scan of a folder in a video library
+// ("scan this folder"): what is new there is added, nothing is removed. It
+// answers with the job (queued, or already running); the progress endpoint
+// lists the jobs.
+func StartMediaPathScan(c *gin.Context) {
+	var req ScanMediaPathReq
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ErrorResp(c, err, 400)
+		return
+	}
+	cfg, err := db.GetMediaConfig(model.MediaTypeVideo)
+	if err != nil {
+		common.ErrorResp(c, err, 500)
+		return
+	}
+	if !cfg.Enabled {
+		common.ErrorStrResp(c, "该媒体库未启用", 400)
+		return
+	}
+	job, err := media.QueueScanOfPath(req.Path, media.ScanRequest{})
+	if errors.Is(err, media.ErrNotInLibrary) {
+		common.ErrorResp(c, err, 400)
+		return
+	}
+	if err != nil {
+		common.ErrorResp(c, err, 500)
+		return
+	}
+	common.SuccessResp(c, job)
+}
+
 // GetMediaScanProgress 获取扫描进度
 func GetMediaScanProgress(c *gin.Context) {
 	mediaType := model.MediaType(c.Query("media_type"))
