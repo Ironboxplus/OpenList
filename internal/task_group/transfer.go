@@ -21,6 +21,10 @@ type SrcPathToRemove string
 // ActualPath
 type DstPathToHook string
 
+// OnDone is called once the transfers of the group are over and at least one
+// of them succeeded, after the hooks and the removals of the group.
+type OnDone func(ctx context.Context)
+
 func HookAndRemove(ctx context.Context, dstPath string, payloads ...any) {
 	dstStorage, dstActualPath, err := op.GetStorageAndActualPath(dstPath)
 	if err != nil {

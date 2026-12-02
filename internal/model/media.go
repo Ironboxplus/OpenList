@@ -140,4 +140,46 @@ type MediaScanProgress struct {
 	Done       int       `json:"done"`
 	Message    string    `json:"message"`
 	Error      string    `json:"error,omitempty"`
+	// Jobs are the incremental scans of the media type, the live ones and the
+	// last finished ones (see MediaScanJob).
+	Jobs []MediaScanJob `json:"jobs,omitempty"`
+}
+
+// The states of a MediaScanJob.
+const (
+	MediaScanJobQueued  = "queued"
+	MediaScanJobRunning = "running"
+	MediaScanJobWaiting = "waiting" // nothing new was there yet: it looks again
+	MediaScanJobDone    = "done"
+	MediaScanJobFailed  = "failed"
+)
+
+// MediaScanJob is an incremental scan of one path of a video library: the
+// target of a finished offline download, or a folder a person asked to scan.
+// It adds what is new there and removes nothing (removing is the full scan's).
+// Kept in memory only.
+type MediaScanJob struct {
+	ID        string    `json:"id"`
+	MediaType MediaType `json:"media_type"`
+	Path      string    `json:"path"`
+	State     string    `json:"state"`
+	// Attempt counts the looks at the path (a download's files can show up late).
+	Attempt int `json:"attempt"`
+	// Items are the works the scan added or changed; empty when it found nothing new.
+	Items     []MediaScanJobItem `json:"items"`
+	Error     string             `json:"error,omitempty"`
+	CreatedAt time.Time          `json:"created_at"`
+	EndedAt   *time.Time         `json:"ended_at,omitempty"`
+}
+
+// MediaScanJobItem is a work an incremental scan added or changed.
+type MediaScanJobItem struct {
+	ID       uint   `json:"id"`
+	Path     string `json:"path"` // VFS path of the work's folder or file
+	Title    string `json:"title"`
+	IsFolder bool   `json:"is_folder"`
+	// Recognized is false when the work still needs a person's look: the rules
+	// were unsure (confidence below MediaPendingConfidence) or a search left
+	// candidates to choose from.
+	Recognized bool `json:"recognized"`
 }

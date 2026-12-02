@@ -50,6 +50,11 @@ type Driver struct {
 	// GetPaths records every path Get was asked for, in order.
 	GetPaths []string
 
+	// OnList, when set, is called with the driver-side path of each directory
+	// List is asked for, before it is listed (to hold a listing up). Set it
+	// before the first call.
+	OnList func(path string)
+
 	// CloudLike makes the driver behave like a cloud drive rather than a
 	// file system: every node gets an ID of its own, MakeDir refuses a name
 	// that is taken, and nothing can be made or put in a directory that was
@@ -187,6 +192,9 @@ func (d *Driver) Get(_ context.Context, path string) (model.Obj, error) {
 }
 
 func (d *Driver) List(_ context.Context, dir model.Obj, _ model.ListArgs) ([]model.Obj, error) {
+	if d.OnList != nil {
+		d.OnList(dir.GetPath())
+	}
 	d.Lists.Add(1)
 	d.mu.Lock()
 	defer d.mu.Unlock()

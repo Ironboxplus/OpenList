@@ -88,3 +88,45 @@ func TestDownloadTaskRun_RemovesCompleted115OpenRecord(t *testing.T) {
 		t.Fatalf("want 1 cleanup remove, got %d", removeCount)
 	}
 }
+
+// A tool that downloads into the target directory itself (115's cloud download
+// into a 115 folder: TempDir == DstDirPath) moves nothing afterwards, so no
+// write and no transfer hook ever follows. The download's completion is what
+// tells the hooks that the files are there.
+func TestDownloadedHookIsToldWhenTheToolDownloadsIntoTheTarget(t *testing.T) {
+	previousDelay := completedOfflineTaskCleanupDelay
+	completedOfflineTaskCleanupDelay = 0
+	previousHooks := downloadedHooks
+	defer func() {
+		completedOfflineTaskCleanupDelay = previousDelay
+		downloadedHooks = previousHooks
+	}()
+	var told []string
+	downloadedHooks = nil
+	RegisterDownloadedHook(func(_ context.Context, taskID, dstDirPath string) {
+		told = append(told, taskID+" "+dstDirPath)
+	})
+
+	tool := &mockTool{
+		name:       "115 Open",
+		addURLFunc: func(args *AddUrlArgs) (string, error) { return "gid-1", nil },
+		removeFunc: func(task *DownloadTask) error { return nil },
+		statusFunc: func(task *DownloadTask) (*Status, error) {
+			return &Status{Completed: true, Status: "completed"}, nil
+		},
+		runFunc: func(task *DownloadTask) error { return errs.NotSupport },
+	}
+	task := &DownloadTask{
+		Url:        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+		DstDirPath: "/115/云下载",
+		TempDir:    "/115/云下载",
+		tool:       tool,
+	}
+	task.SetCtx(context.Background())
+	if err := task.Run(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if want := task.GetID() + " /115/云下载"; len(told) != 1 || told[0] != want {
+		t.Fatalf("hooks told %q, want once %q", told, want)
+	}
+}
