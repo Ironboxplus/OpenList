@@ -1882,6 +1882,9 @@ func (y *Cloud189PC) SaveFamilyFileToPersonCloud(ctx context.Context, familyId s
 				return err
 			}
 		case 4:
+			if state.FailedCount > 0 {
+				return fmt.Errorf("189pc COPY batch task %s finished with %d failed", resp.TaskID, state.FailedCount)
+			}
 			return nil
 		}
 		time.Sleep(time.Millisecond * 400)
@@ -1993,6 +1996,9 @@ func (y *Cloud189PC) WaitBatchTask(aType string, taskID string, t time.Duration)
 		case 2:
 			return ErrIsConflict
 		case 4:
+			if state.FailedCount > 0 {
+				return fmt.Errorf("189pc %s batch task %s finished with %d failed", aType, taskID, state.FailedCount)
+			}
 			return nil
 		}
 		time.Sleep(t)
