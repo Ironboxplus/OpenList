@@ -704,8 +704,8 @@ func FetchFileReader(ctx context.Context, vfsPath string) io.ReadCloser {
 		_ = link.Close()
 		return nil
 	}
-	link.SyncClosers.Add(rc)
-	return utils.ReadCloser{Reader: rc, Closer: link}
+	closers := utils.NewClosers(rc, link)
+	return utils.ReadCloser{Reader: rc, Closer: &closers}
 }
 
 // walkVFS 递归遍历 VFS 路径，收集匹配的媒体文件路径（每个目录都刷新缓存）

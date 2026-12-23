@@ -146,13 +146,21 @@ func openEnvelope(key []byte, raw []byte, now int64, rc *replayCache, replayWind
 	if d := now - env.Timestamp; d > replayWindow || d < -replayWindow {
 		return nil, nil, fmt.Errorf("timestamp outside replay window (%ds)", d)
 	}
-	if !rc.checkAndAdd(env.Nonce, now) {
+	if len(env.Nonce) == 0 || len(env.Nonce) > 128 {
+		return nil, nil, errors.New("invalid nonce length")
+	}
+	if rc.has(env.Nonce, now) {
 		return nil, nil, errors.New("replayed nonce")
 	}
 	aad := envelopeAAD(env.Sender, env.PubKey, env.Timestamp, env.Nonce)
 	plain, err := open(key, env.Cipher, aad)
 	if err != nil {
 		return nil, nil, fmt.Errorf("decrypt failed (wrong cluster key or tampered): %w", err)
+	}
+	// Record nonce ONLY after AEAD authentication succeeds so unauthenticated
+	// clients cannot poison replayCache.
+	if !rc.checkAndAdd(env.Nonce, now) {
+		return nil, nil, errors.New("replayed nonce")
 	}
 	var msg syncMessage
 	if err := json.Unmarshal(plain, &msg); err != nil {
@@ -171,6 +179,13 @@ type replayCache struct {
 
 func newReplayCache(window int64) *replayCache {
 	return &replayCache{seen: make(map[string]int64), window: window}
+}
+
+func (rc *replayCache) has(nonce string, now int64) bool {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	t, ok := rc.seen[nonce]
+	return ok && now-t <= rc.window
 }
 
 // checkAndAdd returns false if the nonce was already seen (a replay); otherwise

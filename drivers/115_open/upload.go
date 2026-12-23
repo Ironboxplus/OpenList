@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"time"
 
@@ -197,16 +198,36 @@ func (d *Open115) multpartUpload(ctx context.Context, stream model.FileStreamer,
 				if err != nil {
 					if isPartAlreadyExistError(err) {
 						log.Infof("115 OSS part %d already exists, retrieving from ListUploadedParts", i)
-						lpr, listErr := bucket.ListUploadedParts(imur, oss.WithContext(ctx))
-						if listErr != nil {
-							return fmt.Errorf("part %d already exists but ListUploadedParts failed: %w", i, listErr)
-						}
-						for _, p := range lpr.UploadedParts {
-							if p.PartNumber == int(i) {
-								parts[i-1] = oss.UploadPart{PartNumber: p.PartNumber, ETag: p.ETag}
-								log.Infof("115 OSS part %d recovered: ETag=%s", i, p.ETag)
-								return nil
+						found := false
+						marker := 0
+						for {
+							opts := []oss.Option{oss.WithContext(ctx)}
+							if marker > 0 {
+								opts = append(opts, oss.PartNumberMarker(marker))
 							}
+							lpr, listErr := bucket.ListUploadedParts(imur, opts...)
+							if listErr != nil {
+								return fmt.Errorf("part %d already exists but ListUploadedParts failed: %w", i, listErr)
+							}
+							for _, p := range lpr.UploadedParts {
+								if p.PartNumber == int(i) {
+									parts[i-1] = oss.UploadPart{PartNumber: p.PartNumber, ETag: p.ETag}
+									log.Infof("115 OSS part %d recovered: ETag=%s", i, p.ETag)
+									found = true
+									break
+								}
+							}
+							if found || !lpr.IsTruncated {
+								break
+							}
+							nextMarker, convErr := strconv.Atoi(lpr.NextPartNumberMarker)
+							if convErr != nil || nextMarker <= marker {
+								break
+							}
+							marker = nextMarker
+						}
+						if found {
+							return nil
 						}
 						return fmt.Errorf("part %d reported as existing but not found in ListUploadedParts", i)
 					}

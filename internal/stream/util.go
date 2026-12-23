@@ -149,13 +149,13 @@ func (r *RefreshableRangeReader) RangeRead(ctx context.Context, httpRange http_r
 
 func (r *RefreshableRangeReader) refreshAndRetry(ctx context.Context, httpRange http_range.Range) (io.ReadCloser, error) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	if err := r.doRefreshLocked(ctx); err != nil {
+		r.mu.Unlock()
 		return nil, err
 	}
 
 	reader, err := r.getInnerReader()
+	r.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -203,7 +203,7 @@ func (s *selfHealingReadCloser) Read(p []byte) (n int, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.closed {
+	if s.closed || s.ReadCloser == nil {
 		return 0, errors.New("read from closed reader")
 	}
 
@@ -275,6 +275,13 @@ func (s *selfHealingReadCloser) reconnectFromCurrentOffsetLocked() error {
 		nextRange.Length -= s.bytesRead
 	}
 
+	// Release the old reader (and any FileGate connection slot it holds) BEFORE
+	// opening the replacement stream so a 1-slot FileGate cannot self-deadlock.
+	if s.ReadCloser != nil {
+		_ = s.ReadCloser.Close()
+		s.ReadCloser = nil
+	}
+
 	s.refresher.mu.Lock()
 	refreshErr := s.refresher.doRefreshLocked(s.ctx)
 	if refreshErr != nil {
@@ -293,7 +300,6 @@ func (s *selfHealingReadCloser) reconnectFromCurrentOffsetLocked() error {
 		return rangeErr
 	}
 
-	_ = s.ReadCloser.Close()
 	s.ReadCloser = newRc
 	log.Infof("Successfully refreshed link and reconnected from offset %d", nextRange.Start)
 	return nil
@@ -319,7 +325,12 @@ func (s *selfHealingReadCloser) Close() error {
 		return nil
 	}
 	s.closed = true
-	return s.ReadCloser.Close()
+	if s.ReadCloser == nil {
+		return nil
+	}
+	rc := s.ReadCloser
+	s.ReadCloser = nil
+	return rc.Close()
 }
 
 func GetRangeReaderFromLink(size int64, link *model.Link) (model.RangeReaderIF, error) {
@@ -409,7 +420,7 @@ func GetRangeReaderFromLink(size int64, link *model.Link) (model.RangeReaderIF, 
 		if httpRange.Length > 0 && response.ContentLength == 0 {
 			response.Body.Close()
 			return nil, fmt.Errorf("link expired: server returned status %d with Content-Length: 0 (expected %d bytes from %s)",
-				response.StatusCode, httpRange.Length, link.URL)
+				response.StatusCode, httpRange.Length, net.RedactURL(link.URL))
 		}
 		if ServerDownloadLimit != nil {
 			response.Body = &RateLimitReader{
@@ -673,11 +684,13 @@ func NewStreamSectionReader(file model.FileStreamer, sectionSize int, up *model.
 	if err != nil {
 		return nil, err
 	}
-	file.Add(hc)
 	ss := &hybridSectionReader{file: file, hc: hc, fileSize: file.GetSize()}
-	// Wait for any pending prefetch when the file is closed so we don't
-	// race against ss.hc being freed.
-	file.Add(closerFunc(ss.waitPrefetch))
+	// Wait for any pending prefetch BEFORE closing hc so the background goroutine
+	// never races against a closed HybridCache (utils.Closers runs FIFO).
+	file.Add(closerFunc(func() error {
+		_ = ss.waitPrefetch()
+		return hc.Close()
+	}))
 	return ss, nil
 }
 

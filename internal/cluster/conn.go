@@ -79,6 +79,7 @@ type peerConn struct {
 
 	idMu   sync.RWMutex
 	nodeID string // learned from the first authenticated frame
+	authed atomic.Bool
 
 	closeOnce sync.Once
 	closed    chan struct{}
@@ -195,11 +196,17 @@ func shortErr(err error) string {
 	return s
 }
 
+const authWait = 10 * time.Second
+
 // readPump authenticates and dispatches every incoming frame for the connection's
 // lifetime.
 func (c *peerConn) readPump() {
 	c.ws.SetReadLimit(maxFrameBytes)
-	_ = c.ws.SetReadDeadline(time.Now().Add(pongWait))
+	initialDeadline := pongWait
+	if !c.outbound && !c.authed.Load() {
+		initialDeadline = authWait
+	}
+	_ = c.ws.SetReadDeadline(time.Now().Add(initialDeadline))
 	c.ws.SetPongHandler(func(appData string) error {
 		if len(appData) == 8 {
 			sent := int64(binary.BigEndian.Uint64([]byte(appData)))
@@ -406,6 +413,7 @@ func wsURL(peer string) string {
 // hello (our inventory + known peer addresses for PEX + groups doc + credential
 // digests) so discovery and anti-entropy begin immediately.
 func (m *Manager) startConn(c *peerConn) {
+	c.authed.Store(true)
 	m.conns.add(c)
 	go c.writePump()
 	go c.readPump()
@@ -441,7 +449,10 @@ func (m *Manager) ServeWS(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	m.startConn(newPeerConn(m, ws, false, ""))
+	// Inbound peers stay unregistered and receive no frames until their first
+	// sealed frame passes AEAD authentication in handleFrame.
+	c := newPeerConn(m, ws, false, "")
+	go c.readPump()
 }
 
 // dialSupervisor keeps live outbound connections to bootstrap seeds and to every

@@ -954,6 +954,18 @@ func (m *Manager) handleFrame(c *peerConn, data []byte) {
 		c.close(reasonSelf) // connected to ourselves
 		return
 	}
+	if !c.outbound && c.authed.CompareAndSwap(false, true) {
+		if c.ws != nil {
+			_ = c.ws.SetReadDeadline(time.Now().Add(pongWait))
+		}
+		if m.conns != nil {
+			m.conns.add(c)
+		}
+		if c.ws != nil {
+			go c.writePump()
+			m.sendTo(c, m.helloMessage())
+		}
+	}
 	if c.node() == "" {
 		m.bindConn(c, env.Sender)
 	}

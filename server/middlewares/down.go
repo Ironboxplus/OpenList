@@ -27,6 +27,7 @@ func Down(verifyFunc func(string, string) error) func(c *gin.Context) {
 		meta, err := op.GetNearestMeta(rawPath)
 		if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
 			common.ErrorPage(c, err, 500, true)
+			c.Abort()
 			return
 		}
 		common.GinAppendValues(c, conf.MetaKey, meta)

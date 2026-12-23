@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -78,6 +79,27 @@ func (c *KeyedCache[T]) Pop(key string) (T, bool) {
 		return entry.data, true
 	}
 	return *new(T), false
+}
+
+// PopPrefix removes and returns all entries whose key equals prefix or sits
+// under prefix+"/", cleaning orphaned descendants even if prefix is absent.
+func (c *KeyedCache[T]) PopPrefix(prefix string) map[string]T {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var sub string
+	if prefix == "/" {
+		sub = "/"
+	} else {
+		sub = strings.TrimSuffix(prefix, "/") + "/"
+	}
+	out := make(map[string]T)
+	for k, entry := range c.entries {
+		if k == prefix || strings.HasPrefix(k, sub) {
+			out[k] = entry.data
+			delete(c.entries, k)
+		}
+	}
+	return out
 }
 
 func (c *KeyedCache[T]) Clear() {

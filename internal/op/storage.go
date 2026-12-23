@@ -528,7 +528,11 @@ func getStorageVirtualFilesByPath(prefix string, rootCallback func(driver.Driver
 		prefix += "/"
 	}
 	set := make(map[string]int)
-	var wg sync.WaitGroup
+	type rootJob struct {
+		idx int
+		drv driver.Driver
+	}
+	var rootJobs []rootJob
 	for _, v := range storages {
 		// Exclude prefix itself and non prefix
 		p, found := strings.CutPrefix(utils.GetActualMountPath(v.GetStorage().MountPath), prefix)
@@ -542,13 +546,11 @@ func getStorageVirtualFilesByPath(prefix string, rootCallback func(driver.Driver
 
 		if idx, ok := set[name]; ok {
 			if !found {
-				files[idx].(*model.Object).Mask = model.Locked | model.Virtual
+				if o, ok := files[idx].(*model.Object); ok {
+					o.Mask = model.Locked | model.Virtual
+				}
 				if rootCallback != nil {
-					wg.Add(1)
-					go func() {
-						defer wg.Done()
-						files[idx] = rootCallback(v, files[idx])
-					}()
+					rootJobs = append(rootJobs, rootJob{idx: idx, drv: v})
 				}
 			}
 			continue
@@ -565,18 +567,28 @@ func getStorageVirtualFilesByPath(prefix string, rootCallback func(driver.Driver
 			obj.Mask = model.Locked | model.Virtual
 			files = append(files, obj)
 			if rootCallback != nil {
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
-					files[idx] = rootCallback(v, files[idx])
-				}()
+				rootJobs = append(rootJobs, rootJob{idx: idx, drv: v})
 			}
 		} else {
 			obj.Mask = model.ReadOnly | model.Virtual
 			files = append(files, obj)
 		}
 	}
-	if rootCallback != nil {
+	if rootCallback != nil && len(rootJobs) > 0 {
+		// Deduplicate per-index callbacks so .balance mounts never race writing files[idx].
+		seenIdx := make(map[int]struct{}, len(rootJobs))
+		var wg sync.WaitGroup
+		for _, job := range rootJobs {
+			if _, dup := seenIdx[job.idx]; dup {
+				continue
+			}
+			seenIdx[job.idx] = struct{}{}
+			wg.Add(1)
+			go func(idx int, drv driver.Driver) {
+				defer wg.Done()
+				files[idx] = rootCallback(drv, files[idx])
+			}(job.idx, job.drv)
+		}
 		wg.Wait()
 	}
 	return files

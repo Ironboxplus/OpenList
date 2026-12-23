@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -43,6 +44,7 @@ type Open115 struct {
 	// observable status (see WithOnAccessTokenInvalid below), not this flag, so
 	// a dropped first notification can never permanently silence every retry.
 	tokenInvalid atomic.Bool
+	tokenMu      sync.Mutex
 	refresh      refreshState
 }
 
@@ -65,25 +67,41 @@ func (d *Open115) Init(ctx context.Context) error {
 	// This client generation can finish an old request after cluster recovery has
 	// replaced the storage. The SDK reports the exact access token used by each
 	// success/failure so callbacks can bind to the current generation.
+	d.tokenMu.Lock()
 	observedAccessToken := d.Addition.AccessToken
+	initAccessToken := d.Addition.AccessToken
+	initRefreshToken := d.Addition.RefreshToken
+	d.tokenMu.Unlock()
 	mount := d.GetStorage().MountPath
-	opts := []sdk.Option{sdk.WithRefreshToken(d.Addition.RefreshToken),
-		sdk.WithAccessToken(d.Addition.AccessToken),
+	opts := []sdk.Option{sdk.WithRefreshToken(initRefreshToken),
+		sdk.WithAccessToken(initAccessToken),
 		sdk.WithOnRefreshToken(func(s1, s2 string) {
+			d.tokenMu.Lock()
 			d.Addition.AccessToken = s1
 			d.Addition.RefreshToken = s2
+			d.tokenMu.Unlock()
 			op.MustSaveDriverStorage(d)
 		}),
-		// Only the group's refresher may spend the single-use refresh_token; a
-		// member whose token was rejected asks the cluster for the new pair.
-		sdk.WithRefreshPolicy(func() bool { return op.RefreshAllowed(mount) }),
+		// Only the group's refresher may spend the single-use refresh_token, and
+		// never an ephemeral probe driver (ID == 0) that cannot persist the new pair.
+		sdk.WithRefreshPolicy(func() bool {
+			st := d.GetStorage()
+			return st != nil && st.ID != 0 && op.RefreshAllowed(mount)
+		}),
 		sdk.WithOnRefreshResult(func(ev sdk.RefreshEvent) { d.onRefreshResult(mount, ev) }),
 		// Cluster token-validity protocol: a node only shares a token it has
 		// proven valid, and pulls a fresh one from a healthy peer when its own
 		// dies. Edge-triggered so the cluster only reacts to real transitions.
 		sdk.WithOnAccessTokenValid(func(accessToken string) {
 			st := d.GetStorage()
-			if st == nil || d.Addition.AccessToken != accessToken {
+			d.tokenMu.Lock()
+			matches := st != nil && d.Addition.AccessToken == accessToken
+			changedGen := matches && accessToken != observedAccessToken
+			if changedGen {
+				observedAccessToken = accessToken
+			}
+			d.tokenMu.Unlock()
+			if !matches {
 				return
 			}
 			currentAddition := st.Addition
@@ -95,7 +113,7 @@ func (d *Open115) Init(ctx context.Context) error {
 			// A refresh creates a new credential generation even when the mount
 			// never left WORK. Publish that generation after the retried request
 			// proves it, and also recover any pre-existing error status.
-			if accessToken != observedAccessToken || d.shouldNotifyTokenValid() {
+			if changedGen || d.shouldNotifyTokenValid() {
 				op.NotifyStorageTokenValidWithSnapshot(d, currentAddition, currentModified)
 			}
 		}),
@@ -402,8 +420,9 @@ func (d *Open115) Rename(ctx context.Context, srcObj model.Obj, newName string) 
 	}
 	obj, ok := srcObj.(*Obj)
 	if ok {
-		obj.Fn = newName
-		return srcObj, nil
+		cloned := *obj
+		cloned.Fn = newName
+		return &cloned, nil
 	}
 	return nil, nil
 }
@@ -736,6 +755,9 @@ func (d *Open115) upload(ctx context.Context, dstDir model.Obj, file model.FileS
 	// 2. two way verify
 	if utils.SliceContains([]int{6, 7, 8}, resp.Status) {
 		signCheck := strings.Split(resp.SignCheck, "-") //"sign_check": "2392148-2392298" 取2392148-2392298之间的内容(包含2392148、2392298)的sha1
+		if len(signCheck) != 2 {
+			return "", fmt.Errorf("invalid 115 sign_check range %q", resp.SignCheck)
+		}
 		start, err := strconv.ParseInt(signCheck[0], 10, 64)
 		if err != nil {
 			return "", err
@@ -782,10 +804,16 @@ func (d *Open115) upload(ctx context.Context, dstDir model.Obj, file model.FileS
 }
 
 func (d *Open115) OfflineDownload(ctx context.Context, uris []string, dstDir model.Obj) ([]string, error) {
+	if err := d.waitAPI(ctx, "OfflineDownload"); err != nil {
+		return nil, err
+	}
 	return d.client.AddOfflineTaskURIs(ctx, uris, dstDir.GetID())
 }
 
 func (d *Open115) OfflineDownloadWithDetails(ctx context.Context, uris []string, dstDir model.Obj) ([]string, []sdk.AddOfflineTaskURIsResp, string, error) {
+	if err := d.waitAPI(ctx, "OfflineDownloadWithDetails"); err != nil {
+		return nil, nil, "", err
+	}
 	var envelope sdk.Resp[[]sdk.AddOfflineTaskURIsResp]
 	response, err := d.client.AuthRequestRaw(ctx, sdk.ApiAddOffline, http.MethodPost, nil, sdk.ReqWithForm(sdk.Form{
 		"urls":       strings.Join(uris, "\n"),
@@ -808,10 +836,16 @@ func (d *Open115) OfflineDownloadWithDetails(ctx context.Context, uris []string,
 }
 
 func (d *Open115) DeleteOfflineTask(ctx context.Context, infoHash string, deleteFiles bool) error {
+	if err := d.waitAPI(ctx, "DeleteOfflineTask"); err != nil {
+		return err
+	}
 	return d.client.DeleteOfflineTask(ctx, infoHash, deleteFiles)
 }
 
 func (d *Open115) OfflineList(ctx context.Context) (*sdk.OfflineTaskListResp, error) {
+	if err := d.waitAPI(ctx, "OfflineList"); err != nil {
+		return nil, err
+	}
 	// 获取第一页
 	resp, err := d.client.OfflineTaskList(ctx, 1)
 	if err != nil {
@@ -820,6 +854,9 @@ func (d *Open115) OfflineList(ctx context.Context) (*sdk.OfflineTaskListResp, er
 	// 如果有多页，获取所有页面的任务
 	if resp.PageCount > 1 {
 		for page := 2; page <= resp.PageCount; page++ {
+			if err := d.waitAPI(ctx, "OfflineList"); err != nil {
+				return nil, err
+			}
 			pageResp, err := d.client.OfflineTaskList(ctx, int64(page))
 			if err != nil {
 				return nil, err
@@ -831,6 +868,9 @@ func (d *Open115) OfflineList(ctx context.Context) (*sdk.OfflineTaskListResp, er
 }
 
 func (d *Open115) GetDetails(ctx context.Context) (*model.StorageDetails, error) {
+	if err := d.waitAPI(ctx, "GetDetails"); err != nil {
+		return nil, err
+	}
 	userInfo, err := d.client.UserInfo(ctx)
 	if err != nil {
 		return nil, err

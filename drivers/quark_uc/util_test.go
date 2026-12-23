@@ -36,6 +36,9 @@ var testDriverSeq int
 func newTestDriver(srvURL string) *QuarkOrUC {
 	testDriverSeq++
 	d := &QuarkOrUC{Storage: model.Storage{MountPath: fmt.Sprintf("test-%d", testDriverSeq)}}
+	if err := db.CreateStorage(&d.Storage); err != nil {
+		panic(err)
+	}
 	d.conf = Conf{
 		ua:      "test-ua",
 		referer: "https://pan.quark.cn",

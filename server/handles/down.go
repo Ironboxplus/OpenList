@@ -93,18 +93,19 @@ func redirect(c *gin.Context, link *model.Link) {
 	var err error
 	c.Header("Referrer-Policy", "no-referrer")
 	c.Header("Cache-Control", "max-age=0, no-cache, no-store, must-revalidate")
+	targetURL := link.URL
 	if setting.GetBool(conf.ForwardDirectLinkParams) {
 		query := c.Request.URL.Query()
 		for _, v := range conf.SlicesMap[conf.IgnoreDirectLinkParams] {
 			query.Del(v)
 		}
-		link.URL, err = utils.InjectQuery(link.URL, query)
+		targetURL, err = utils.InjectQuery(targetURL, query)
 		if err != nil {
 			common.ErrorPage(c, err, 500)
 			return
 		}
 	}
-	c.Redirect(302, link.URL)
+	c.Redirect(302, targetURL)
 }
 
 func proxy(c *gin.Context, link *model.Link, file model.Obj, proxyRange bool) {
@@ -115,11 +116,14 @@ func proxy(c *gin.Context, link *model.Link, file model.Obj, proxyRange bool) {
 		for _, v := range conf.SlicesMap[conf.IgnoreDirectLinkParams] {
 			query.Del(v)
 		}
-		link.URL, err = utils.InjectQuery(link.URL, query)
-		if err != nil {
-			common.ErrorPage(c, err, 500)
+		newURL, injErr := utils.InjectQuery(link.URL, query)
+		if injErr != nil {
+			common.ErrorPage(c, injErr, 500)
 			return
 		}
+		linkCopy := *link
+		linkCopy.URL = newURL
+		link = &linkCopy
 	}
 	if proxyRange {
 		link = common.ProxyRange(c, link, file.GetSize())

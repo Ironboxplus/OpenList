@@ -44,13 +44,18 @@ func (cm *CacheManager) DeleteDirectoryTree(storage driver.Driver, dirPath strin
 	cm.deleteDirectoryTree(Key(storage, dirPath))
 }
 func (cm *CacheManager) deleteDirectoryTree(key string) {
-	if dirCache, exists := cm.dirCache.Pop(key); exists {
-		for _, obj := range dirCache.objs {
-			if obj.IsDir() {
-				cm.deleteDirectoryTree(stdpath.Join(key, obj.GetName()))
-			} else {
-				cm.linkCache.DeleteKey(stdpath.Join(key, obj.GetName()))
+	popped := cm.dirCache.PopPrefix(key)
+	for dirKey, dc := range popped {
+		dc.mu.RLock()
+		names := make([]string, 0, len(dc.objs))
+		for _, obj := range dc.objs {
+			if !obj.IsDir() {
+				names = append(names, obj.GetName())
 			}
+		}
+		dc.mu.RUnlock()
+		for _, name := range names {
+			cm.linkCache.DeleteKey(stdpath.Join(dirKey, name))
 		}
 	}
 }
@@ -167,10 +172,12 @@ const (
 )
 
 func newDirectoryCache(objs []model.Obj) *directoryCache {
+	objsCopy := make([]model.Obj, len(objs))
+	copy(objsCopy, objs)
 	sorted := make([]model.Obj, len(objs))
 	copy(sorted, objs)
 	return &directoryCache{
-		objs:   objs,
+		objs:   objsCopy,
 		sorted: sorted,
 	}
 }
@@ -206,8 +213,9 @@ func (dc *directoryCache) UpdateObject(oldName string, newObj model.Obj) {
 func (dc *directoryCache) GetSortedObjects(meta driver.Meta) []model.Obj {
 	dc.mu.RLock()
 	if dc.dirtyFlags == 0 {
+		sorted := dc.sorted
 		dc.mu.RUnlock()
-		return dc.sorted
+		return sorted
 	}
 	dc.mu.RUnlock()
 	dc.mu.Lock()

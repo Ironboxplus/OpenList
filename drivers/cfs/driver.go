@@ -450,9 +450,21 @@ func (f *rangeFile) Seek(offset int64, whence int) (int64, error) {
 		return 0, errors.New("cfs: seek before the start of the file")
 	}
 	if offset != f.off {
+		if c, ok := f.cur.(io.Closer); ok {
+			_ = c.Close()
+		}
 		f.off, f.cur = offset, nil
 	}
 	return offset, nil
+}
+
+func (f *rangeFile) Close() error {
+	if c, ok := f.cur.(io.Closer); ok {
+		f.cur = nil
+		return c.Close()
+	}
+	f.cur = nil
+	return nil
 }
 
 var _ driver.Driver = (*Cfs)(nil)

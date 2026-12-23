@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	gonet "net" // 标准库 net 包：用于 Dialer 与 safeTransport 的云元数据 IP 拦截
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -114,7 +115,7 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request, name string, modTime time
 			if errors.As(err, &statusCode) {
 				code = int(statusCode)
 			}
-			http.Error(w, err.Error(), code)
+			http.Error(w, http.StatusText(code), code)
 			return nil
 		}
 		sendContent = reader
@@ -138,7 +139,7 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request, name string, modTime time
 			if errors.As(err, &statusCode) {
 				code = int(statusCode)
 			}
-			http.Error(w, err.Error(), code)
+			http.Error(w, http.StatusText(code), code)
 			return nil
 		}
 		sendSize = ra.Length
@@ -147,7 +148,8 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request, name string, modTime time
 	case len(ranges) > 1:
 		sendSize, err = rangesMIMESize(ranges, contentType, size)
 		if err != nil {
-			http.Error(w, err.Error(), http.StatusRequestedRangeNotSatisfiable)
+			http.Error(w, http.StatusText(http.StatusRequestedRangeNotSatisfiable), http.StatusRequestedRangeNotSatisfiable)
+			return nil
 		}
 		code = http.StatusPartialContent
 
@@ -288,6 +290,24 @@ func ProcessHeader(origin, override http.Header) http.Header {
 	return result
 }
 
+// RedactURL strips query parameters, userinfo, and fragments from rawURL so
+// pre-signed cloud URLs and credentials are never echoed into logs or errors.
+func RedactURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		if i := strings.IndexAny(rawURL, "?#"); i >= 0 {
+			return rawURL[:i]
+		}
+		return rawURL
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+const maxUpstreamErrBodyBytes = 4096
+
 // RequestHttp deal with Header properly then send the request
 func RequestHttp(ctx context.Context, httpMethod string, headerOverride http.Header, URL string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, httpMethod, URL, nil)
@@ -303,19 +323,20 @@ func RequestHttp(ctx context.Context, httpMethod string, headerOverride http.Hea
 	res.Header.Del("set-cookie")
 	if res.StatusCode >= 400 {
 		defer res.Body.Close()
+		safeURL := RedactURL(URL)
 		var reader io.Reader = res.Body
 		if res.Header.Get("Content-Encoding") == "gzip" {
 			gzipReader, err := gzip.NewReader(res.Body)
 			if err != nil {
-				return nil, fmt.Errorf("http request [%s] failure,status: %w decode gzip response: %v", URL, HttpStatusCodeError(res.StatusCode), err)
+				return nil, fmt.Errorf("http request [%s] failure,status: %w decode gzip response: %v", safeURL, HttpStatusCodeError(res.StatusCode), err)
 			}
 			defer gzipReader.Close()
 			reader = gzipReader
 		}
-		all, _ := io.ReadAll(reader)
+		all, _ := io.ReadAll(io.LimitReader(reader, maxUpstreamErrBodyBytes))
 		msg := string(all)
-		log.Debugln(msg)
-		return nil, fmt.Errorf("http request [%s] failure,status: %w response:%s", URL, HttpStatusCodeError(res.StatusCode), msg)
+		log.Debugf("http request [%s] status=%d body=%s", safeURL, res.StatusCode, msg)
+		return nil, fmt.Errorf("http request [%s] failure,status: %w response:%s", safeURL, HttpStatusCodeError(res.StatusCode), msg)
 	}
 	return res, nil
 }
@@ -353,8 +374,8 @@ func NewHttpClient() *http.Client {
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: insecureSkipVerify},
 		// 快速连接超时：10秒建立连接，失败快速重试
 		DialContext: (&gonet.Dialer{
-			Timeout:   10 * time.Second,  // TCP握手超时
-			KeepAlive: 30 * time.Second,  // TCP keep-alive
+			Timeout:   10 * time.Second, // TCP握手超时
+			KeepAlive: 30 * time.Second, // TCP keep-alive
 		}).DialContext,
 		// 响应头超时：15秒等待服务器响应头（平衡API调用与下载检测）
 		ResponseHeaderTimeout: 15 * time.Second,

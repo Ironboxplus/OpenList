@@ -1,10 +1,15 @@
 package handles
 
 import (
+	"context"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/sign"
@@ -12,20 +17,118 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// videoProxyPath is the route (relative to conf.URL.Path, sibling to /p) that
-// streams an arbitrary signed upstream media URL through OpenList. It exists so
-// the browser never fetches a provider's transcoded CDN directly (which fails
-// CORS, e.g. 115's online-play HLS); everything is fetched same-origin and the
-// provider request happens server-side.
-const videoProxyPath = "/video_proxy"
+const (
+	videoProxyPath       = "/video_proxy"
+	videoProxySignPrefix = "video_proxy:"
+	maxM3U8Bytes         = 4 << 20 // 4 MiB cap on HLS manifest reads
+)
+
+func isBlockedProxyAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() ||
+		addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() {
+		return true
+	}
+	// Block CGNAT 100.64.0.0/10 (includes Alibaba Cloud metadata 100.100.100.200).
+	if addr.Is4() {
+		b := addr.As4()
+		if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
+			return true
+		}
+	}
+	return false
+}
+
+func isSafeVideoProxyURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return !isBlockedProxyAddr(addr)
+	}
+	return true
+}
+
+func newVideoProxyHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		ResponseHeaderTimeout: 15 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if ip, err := netip.ParseAddr(host); err == nil {
+				if isBlockedProxyAddr(ip) {
+					return nil, fmt.Errorf("video proxy blocked address %s", ip)
+				}
+				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+			}
+			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+			if err != nil {
+				return nil, err
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("no IP addresses resolved for %s", host)
+			}
+			for _, ip := range ips {
+				if isBlockedProxyAddr(ip) {
+					return nil, fmt.Errorf("video proxy blocked resolved address for %s", host)
+				}
+			}
+			var lastErr error
+			for _, ip := range ips {
+				conn, derr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
+				if derr == nil {
+					return conn, nil
+				}
+				lastErr = derr
+			}
+			return nil, lastErr
+		},
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   time.Hour * 12,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("stopped after 10 redirects")
+			}
+			if !isSafeVideoProxyURL(req.URL.String()) {
+				return fmt.Errorf("video proxy redirect blocked")
+			}
+			return nil
+		},
+	}
+}
+
+var videoProxyHTTPClient = newVideoProxyHTTPClient()
 
 // BuildVideoProxyURL wraps an upstream media URL in a signed OpenList proxy URL.
-// The signature (over the raw upstream URL) prevents the endpoint from acting as
-// an open relay: only URLs OpenList itself produced are accepted.
+// The domain-separated signature prevents the endpoint from acting as an open
+// relay or cross-endpoint signing oracle for /d/ download links.
 func BuildVideoProxyURL(apiURL, rawURL string) string {
 	return apiURL + videoProxyPath +
 		"?url=" + url.QueryEscape(rawURL) +
-		"&sign=" + url.QueryEscape(sign.Sign(rawURL))
+		"&sign=" + url.QueryEscape(sign.Sign(videoProxySignPrefix+rawURL))
 }
 
 // isM3U8 reports whether the upstream response is an HLS manifest, by
@@ -108,6 +211,9 @@ func proxyResolve(ref string, baseURL *url.URL, apiURL string) string {
 			abs = baseURL.ResolveReference(u).String()
 		}
 	}
+	if !isSafeVideoProxyURL(abs) {
+		return ""
+	}
 	return BuildVideoProxyURL(apiURL, abs)
 }
 
@@ -132,8 +238,12 @@ func VideoProxy(c *gin.Context) {
 		common.ErrorStrResp(c, "missing url", 400)
 		return
 	}
-	if err := sign.Verify(rawURL, signParam); err != nil {
+	if err := sign.Verify(videoProxySignPrefix+rawURL, signParam); err != nil {
 		common.ErrorResp(c, err, 401)
+		return
+	}
+	if !isSafeVideoProxyURL(rawURL) {
+		common.ErrorStrResp(c, "forbidden proxy target", 403)
 		return
 	}
 
@@ -148,17 +258,21 @@ func VideoProxy(c *gin.Context) {
 	}
 	req.Header.Set("User-Agent", base.UserAgent)
 
-	resp, err := base.HttpClient.Do(req)
+	resp, err := videoProxyHTTPClient.Do(req)
 	if err != nil {
-		common.ErrorResp(c, err, 500)
+		common.ErrorResp(c, err, 502)
 		return
 	}
 	defer resp.Body.Close()
 
 	if isM3U8(resp.Header.Get("Content-Type"), rawURL) {
-		body, err := io.ReadAll(resp.Body)
+		body, err := io.ReadAll(io.LimitReader(resp.Body, maxM3U8Bytes+1))
 		if err != nil {
 			common.ErrorResp(c, err, 500)
+			return
+		}
+		if len(body) > maxM3U8Bytes {
+			common.ErrorStrResp(c, "manifest too large", 502)
 			return
 		}
 		out := rewriteM3U8(string(body), rawURL, common.GetApiUrl(c))

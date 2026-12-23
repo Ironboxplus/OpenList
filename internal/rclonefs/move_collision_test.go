@@ -2,7 +2,6 @@ package rclonefs_test
 
 import (
 	"bytes"
-	"context"
 	"testing"
 	"time"
 
@@ -16,7 +15,7 @@ func TestMoveWithinCrossDirRenameDoesNotCollideWithExistingName(t *testing.T) {
 	ctx := noHookCtx(t)
 	mount := "/move-collide"
 	_ = mountLocal(t, mount)
-	f, err := rclonefs.New(ctx, mount, mount)
+	f, err := rclonefs.NewFs(ctx, mount)
 	if err != nil {
 		t.Fatal(err)
 	}

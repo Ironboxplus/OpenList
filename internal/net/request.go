@@ -320,7 +320,8 @@ func (d *downloader) interrupt() error {
 	}
 	if d.maxPos != 0 {
 		d.maxPos = 0
-		close(d.chunkCh)
+		// Never close(d.chunkCh) here: workers concurrently requeue chunks
+		// into d.chunkCh and exit via <-d.ctx.Done().
 		if d.concurrency > 0 {
 			d.concurrency = -d.concurrency
 		}
@@ -413,7 +414,7 @@ func (d *downloader) downloadChunk(ch *chunk) bool {
 				continue
 			}
 			log.Warnf("err chunk_%d, object part download error %s, retrying attempt %d. %v",
-				ch.id, params.URL, retry, err)
+				ch.id, RedactURL(params.URL), retry, err)
 		} else if err == errOverloadRetry {
 			overloadRetry++
 			if overloadRetry > d.cfg.PartBodyMaxRetries*10 {
@@ -483,7 +484,13 @@ func (d *downloader) tryDownloadChunk(params *HttpRequestParams, ch *chunk) (int
 	if err != nil {
 		statusCode, ok := errs.UnwrapOrSelf(err).(HttpStatusCodeError)
 		if !ok {
-			return 0, err
+			if d.ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return 0, err
+			}
+			if !d.delay(time.Millisecond * time.Duration(rand.Uint32N(300)+200)) {
+				return 0, errCancelConcurrency
+			}
+			return 0, &errNeedRetry{err}
 		}
 		if statusCode == http.StatusRequestedRangeNotSatisfiable {
 			return 0, err

@@ -26,8 +26,7 @@ func TestOpen115ZeroIDProbeDisallowsRefresh(t *testing.T) {
 	d.Addition.AccessToken = "old-a"
 	d.Addition.RefreshToken = "old-r"
 
-	prev := op.SetRefreshPolicy(func(string) bool { return true })
-	defer op.SetRefreshPolicy(prev)
+	op.SetRefreshCoordinator(nil)
 
 	_ = d.Init(context.Background())
 	if got := refreshCalls.Load(); got != 0 {

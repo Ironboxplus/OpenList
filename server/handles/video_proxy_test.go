@@ -38,7 +38,7 @@ func parseProxied(t *testing.T, proxied string) string {
 	if raw == "" || s == "" {
 		t.Fatalf("proxied url missing url/sign params: %s", proxied)
 	}
-	if err := sign.Verify(raw, s); err != nil {
+	if err := sign.Verify(videoProxySignPrefix+raw, s); err != nil {
 		t.Fatalf("sign verify failed for %q: %v", raw, err)
 	}
 	return raw

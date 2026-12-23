@@ -39,12 +39,18 @@ func TestRequestHttpRedactsQueryAndBoundsErrorBody(t *testing.T) {
 	}
 }
 
+type rrFunc func(context.Context, http_range.Range) (io.ReadCloser, error)
+
+func (f rrFunc) RangeRead(ctx context.Context, r http_range.Range) (io.ReadCloser, error) {
+	return f(ctx, r)
+}
+
 func TestServeHTTPDoesNotLeakUpstreamError(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/d/movie.mkv", nil)
-	rr := func(_ context.Context, _ http_range.Range) (io.ReadCloser, error) {
+	rr := rrFunc(func(_ context.Context, _ http_range.Range) (io.ReadCloser, error) {
 		return nil, fmt.Errorf("http request [https://cdn.example/f?sign=SECRET_URL] failure,status: %w", HttpStatusCodeError(http.StatusForbidden))
-	}
+	})
 	_ = ServeHTTP(rec, req, "movie.mkv", time.Now(), 100, rr)
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403", rec.Code)

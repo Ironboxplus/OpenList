@@ -16,7 +16,7 @@ import (
 // gated body before acquiring a new slot, avoiding a self-deadlock.
 func TestSelfHealingReconnectUnderSingleFileGateSlotDoesNotDeadlock(t *testing.T) {
 	data := []byte("0123456789abcdefghij")
-	gate := NewFileGate().ConnGate("single-slot-key", func() int { return 1 })
+	gate := (&FileGate{}).ConnGate("single-slot-key", func() int { return 1 })
 	var calls atomic.Int32
 
 	makeLink := func() *model.Link {
