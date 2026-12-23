@@ -172,16 +172,20 @@ func (d *Open115) handleAccessTokenInvalid(accessToken string) {
 	// permanently stranding the mount at WORK with cluster recovery
 	// never started. This naturally stops re-notifying once the status
 	// actually leaves WORK.
-	if st.Status == op.WORK {
+	if op.StorageStatus(d) == op.WORK {
 		op.NotifyStorageTokenInvalidWithSnapshot(d, st.Addition, st.Modified)
 	}
 }
 
 func (d *Open115) shouldNotifyTokenValid() bool {
+	status := op.StorageStatus(d)
+	if status == op.RELOADING {
+		return false
+	}
 	if d.tokenInvalid.CompareAndSwap(true, false) {
 		return true
 	}
-	return d.GetStorage().Status != op.WORK
+	return status != op.WORK
 }
 
 func (d *Open115) initLimiter() {

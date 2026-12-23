@@ -142,6 +142,11 @@ func (m *Manager) reconcile(q workqueue.TypedRateLimitingInterface[string], key 
 		q.AddRateLimited(key)
 		return
 	}
+	if op.StorageStatus(d) == op.RELOADING {
+		// Defer cluster credential reconciliation while a storage is reloading.
+		q.AddRateLimited(key)
+		return
+	}
 	before := *d.GetStorage() // also the rollback point
 
 	if _, ok := m.state.credByHash(groupID, credHash(extractCreds(before.Addition))); ok {

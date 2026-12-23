@@ -142,8 +142,8 @@ func list(ctx context.Context, storage driver.Driver, path string, args model.Li
 
 // listIn is list with the directory object, when known; nil looks it up.
 func listIn(ctx context.Context, storage driver.Driver, path string, known model.Obj, args model.ListArgs, resultValidator func([]model.Obj) error) ([]model.Obj, error) {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	path = utils.FixAndCleanPath(path)
 	log.Debugf("op.List %s", path)
@@ -247,8 +247,8 @@ func listIn(ctx context.Context, storage driver.Driver, path string, known model
 
 // Get object from list of files
 func Get(ctx context.Context, storage driver.Driver, path string, excludeTempObj ...bool) (model.Obj, error) {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	path = utils.FixAndCleanPath(path)
 	log.Debugf("op.Get %s", path)
@@ -304,24 +304,19 @@ func Get(ctx context.Context, storage driver.Driver, path string, excludeTempObj
 	}
 
 	// get the obj directly without list so that we can reduce the io.
-	// Skip when the parent directory is already cached in dirCache (and not
-	// refreshing): a missing entry in a cached directory should not bypass
-	// dirCache to trigger remote Get/list calls on every miss.
-	if !dirCacheExists || refreshList {
-		if g, ok := storage.(driver.Getter); ok {
-			obj, err := g.Get(ctx, path)
-			if err == nil {
-				return obj, nil
-			}
-			if !errs.IsNotImplementError(err) && !errs.IsNotSupportError(err) {
-				return nil, errors.WithMessage(err, "failed to get obj")
-			}
+	if g, ok := storage.(driver.Getter); ok {
+		obj, err := g.Get(ctx, path)
+		if err == nil {
+			return obj, nil
+		}
+		if !errs.IsNotImplementError(err) && !errs.IsNotSupportError(err) {
+			return nil, errors.WithMessage(err, "failed to get obj")
 		}
 	}
 
 	if !dirCacheExists || refreshList {
 		var obj model.Obj
-		list(ctx, storage, dir, model.ListArgs{Refresh: refreshList}, func(objs []model.Obj) error {
+		_, err := list(ctx, storage, dir, model.ListArgs{Refresh: refreshList}, func(objs []model.Obj) error {
 			for _, f := range objs {
 				if f.GetName() == name {
 					if excludeTemp && model.ObjHasMask(f, model.Temp) {
@@ -335,6 +330,9 @@ func Get(ctx context.Context, storage driver.Driver, path string, excludeTempObj
 		})
 		if obj != nil {
 			return obj, nil
+		}
+		if err != nil && !errs.IsObjectNotFound(err) && !errors.Is(err, errs.NotFolder) {
+			return nil, errors.WithMessage(err, "failed to get obj")
 		}
 	}
 	if obj, ok := getRecentWrite(ctx, storage, dir, name); ok {
@@ -409,8 +407,8 @@ func sameFile(a, b model.Obj) bool {
 
 // Link get link, if is an url. should have an expiry time
 func Link(ctx context.Context, storage driver.Driver, path string, args model.LinkArgs) (*model.Link, model.Obj, error) {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return nil, nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return nil, nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 
 	mode := storage.Config().LinkCacheMode
@@ -507,8 +505,8 @@ func Link(ctx context.Context, storage driver.Driver, path string, args model.Li
 
 // Other api
 func Other(ctx context.Context, storage driver.Driver, args model.FsOtherArgs) (any, error) {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	o, ok := storage.(driver.Other)
 	if !ok {
@@ -528,8 +526,8 @@ func Other(ctx context.Context, storage driver.Driver, args model.FsOtherArgs) (
 var mkdirG singleflight.Group[any]
 
 func MakeDir(ctx context.Context, storage driver.Driver, path string) error {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	path = utils.FixAndCleanPath(path)
 	key := Key(storage, path)
@@ -578,8 +576,8 @@ func MakeDir(ctx context.Context, storage driver.Driver, path string) error {
 // a driver that refuses a duplicate name returns an error. The result is nil
 // for a driver that doesn't report the new directory.
 func MakeDirIn(ctx context.Context, storage driver.Driver, parentDir model.Obj, parentPath, dirName string) (model.Obj, error) {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	return makeDirIn(ctx, storage, parentDir, utils.FixAndCleanPath(parentPath), dirName)
 }
@@ -628,8 +626,8 @@ func makeDirIn(ctx context.Context, storage driver.Driver, parentDir model.Obj, 
 }
 
 func Move(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string) error {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	srcPath = utils.FixAndCleanPath(srcPath)
 	if utils.PathEqual(srcPath, "/") {
@@ -708,8 +706,8 @@ func Move(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 }
 
 func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string) error {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	srcPath = utils.FixAndCleanPath(srcPath)
 	if utils.PathEqual(srcPath, "/") {
@@ -780,8 +778,8 @@ func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string)
 
 // Copy Just copy file[s] in a storage
 func Copy(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string) error {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	srcPath = utils.FixAndCleanPath(srcPath)
 	dstDirPath = utils.FixAndCleanPath(dstDirPath)
@@ -844,8 +842,8 @@ func Copy(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 }
 
 func Remove(ctx context.Context, storage driver.Driver, path string) error {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	path = utils.FixAndCleanPath(path)
 	if utils.PathEqual(path, "/") {
@@ -884,8 +882,8 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 			log.Errorf("failed to close file streamer, %v", err)
 		}
 	}()
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	// UrlTree PUT
 	if storage.Config().OnlyIndices {
@@ -950,8 +948,8 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 // caller that knows the target does not exist and holds the directory object;
 // the caller also owns closing file.
 func PutInDir(ctx context.Context, storage driver.Driver, parentDir model.Obj, dstDirPath string, file model.FileStreamer, up driver.UpdateProgress) error {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	if model.ObjHasMask(parentDir, model.NoWrite) {
 		return errors.WithStack(errs.PermissionDenied)
@@ -1011,8 +1009,8 @@ func PutInDir(ctx context.Context, storage driver.Driver, parentDir model.Obj, d
 }
 
 func PutURL(ctx context.Context, storage driver.Driver, dstDirPath, dstName, url string) error {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	dstDirPath = utils.FixAndCleanPath(dstDirPath)
 	dstPath := stdpath.Join(dstDirPath, dstName)
@@ -1072,7 +1070,7 @@ func GetDirectUploadTools(storage driver.Driver) []string {
 	if !ok {
 		return nil
 	}
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
 		return nil
 	}
 	return du.GetDirectUploadTools()
@@ -1083,8 +1081,8 @@ func GetDirectUploadInfo(ctx context.Context, tool string, storage driver.Driver
 	if !ok {
 		return nil, errors.WithStack(errs.NotImplement)
 	}
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	dstDirPath = utils.FixAndCleanPath(dstDirPath)
 	dstPath := stdpath.Join(dstDirPath, dstName)

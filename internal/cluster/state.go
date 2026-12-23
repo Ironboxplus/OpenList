@@ -324,7 +324,7 @@ const storageStatusError = "error"
 // error bodies, URLs and tokens.
 func publicStatus(raw string) string {
 	switch raw {
-	case op.WORK, op.DISABLED:
+	case op.WORK, op.DISABLED, op.RELOADING:
 		return raw
 	default:
 		return storageStatusError

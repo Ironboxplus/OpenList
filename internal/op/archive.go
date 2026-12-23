@@ -30,8 +30,8 @@ var (
 )
 
 func GetArchiveMeta(ctx context.Context, storage driver.Driver, path string, args model.ArchiveMetaArgs) (*model.ArchiveMetaProvider, error) {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	path = utils.FixAndCleanPath(path)
 	key := Key(storage, path)
@@ -206,8 +206,8 @@ var (
 )
 
 func ListArchive(ctx context.Context, storage driver.Driver, path string, args model.ArchiveListArgs) ([]model.Obj, error) {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	path = utils.FixAndCleanPath(path)
 	metaKey := Key(storage, path)
@@ -343,8 +343,8 @@ func splitPath(path string) []string {
 }
 
 func ArchiveGet(ctx context.Context, storage driver.Driver, path string, args model.ArchiveListArgs) (model.Obj, model.Obj, error) {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return nil, nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return nil, nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	path = utils.FixAndCleanPath(path)
 	af, err := GetUnwrap(ctx, storage, path)
@@ -401,8 +401,8 @@ var (
 )
 
 func DriverExtract(ctx context.Context, storage driver.Driver, path string, args model.ArchiveInnerArgs) (*model.Link, model.Obj, error) {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return nil, nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return nil, nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	key := stdpath.Join(Key(storage, path), args.InnerPath)
 	if ol, ok := extractCache.Get(key); ok {
@@ -495,8 +495,8 @@ func InternalExtract(ctx context.Context, storage driver.Driver, path string, ar
 }
 
 func ArchiveDecompress(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string, args model.ArchiveDecompressArgs, lazyCache ...bool) error {
-	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
-		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
+	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
+		return errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
 	srcPath = utils.FixAndCleanPath(srcPath)
 	dstDirPath = utils.FixAndCleanPath(dstDirPath)

@@ -9,8 +9,8 @@ import (
 )
 
 // isObjectNotFound reports whether err means the 115 API could not find the
-// requested path, so driver.Get can translate it into errs.ObjectNotFound and
-// let op.Get fall through instead of surfacing a raw SDK error. The SDK
+// requested path, so driver.Get can return errs.NotImplement and let op.Get
+// resolve via its cached list-based path instead of surfacing a raw SDK error. The SDK
 // surfaces "not found" two ways and both must be honored:
 //   - ErrDataEmpty: GetFolderInfoByPath returned an empty array. This is the
 //     realistic case — request.go collapses an empty/`[]` payload to

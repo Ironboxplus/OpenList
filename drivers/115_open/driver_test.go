@@ -1231,10 +1231,11 @@ func TestGetReturnsObjectNotFoundForEmptyData(t *testing.T) {
 
 	// driver.Get defers to op.Get's cached list path with errs.NotImplement so
 	// ancestor listings land in op.Cache.dirCache instead of being discarded.
-	if _, err := driver.Get(context.Background(), "/nonexistent/path"); !errors.Is(err, errs.NotImplement) {
+	ctx := context.WithValue(context.Background(), conf.SkipHookKey, struct{}{})
+	if _, err := driver.Get(ctx, "/nonexistent/path"); !errors.Is(err, errs.NotImplement) {
 		t.Fatalf("driver.Get expected NotImplement, got: %v", err)
 	}
-	if _, err := op.Get(context.Background(), driver, "/nonexistent/path"); !errors.Is(err, errs.ObjectNotFound) {
+	if _, err := op.Get(ctx, driver, "/nonexistent/path"); !errors.Is(err, errs.ObjectNotFound) {
 		t.Fatalf("op.Get expected ObjectNotFound, got: %v", err)
 	}
 }

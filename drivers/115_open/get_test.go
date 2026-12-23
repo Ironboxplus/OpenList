@@ -54,8 +54,8 @@ func TestFromFolderInfo_FileReturnsNotImplement(t *testing.T) {
 	}
 }
 
-// driver.Get maps "path not found" to errs.ObjectNotFound so op.Get can fall
-// through cleanly instead of surfacing a raw SDK error. The SDK surfaces this
+// driver.Get maps "path not found" via isObjectNotFound to errs.NotImplement so
+// op.Get can fall through to its cached list path instead of surfacing a raw SDK error. The SDK surfaces this
 // two ways and both must be honored: ErrDataEmpty (GetFolderInfoByPath returns
 // an empty array — the realistic case) and ErrObjectNotFound (upstream #2596's
 // SDK not-found mapping, kept as a forward-compatible second arm). Any other

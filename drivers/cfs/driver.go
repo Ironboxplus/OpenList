@@ -135,12 +135,14 @@ func waitBacking(ctx context.Context, remote string) error {
 	for {
 		st, _, err := op.GetStorageAndActualPath(remote)
 		if err == nil {
-			if status := st.GetStorage().Status; status != op.WORK {
+			status := op.StorageStatus(st)
+			if status == op.WORK {
+				return nil
+			}
+			if status != op.RELOADING {
 				return fmt.Errorf("the storage %s under remote_path %s is not working: %s", st.GetStorage().MountPath, remote, status)
 			}
-			return nil
-		}
-		if !errors.Is(err, errs.StorageNotFound) {
+		} else if !errors.Is(err, errs.StorageNotFound) {
 			return err
 		}
 		if !waiting {
