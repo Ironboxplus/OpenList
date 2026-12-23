@@ -139,3 +139,34 @@ func TestRewriteM3U8(t *testing.T) {
 		}
 	}
 }
+
+func TestVideoProxySignIsolatedFromDownloadSign(t *testing.T) {
+	seedSign(t)
+	raw := "https://cdn.115.com/v/movie.m3u8?t=123"
+	got := BuildVideoProxyURL(testAPIURL, raw)
+	u, err := url.Parse(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sig := u.Query().Get("sign")
+	// A /video_proxy signature must NOT verify as a raw /d/ download signature.
+	if err := sign.Verify(raw, sig); err == nil {
+		t.Fatalf("video_proxy sign verified directly against raw URL (cross-endpoint signing oracle)")
+	}
+}
+
+func TestVideoProxyRejectsPrivateAndMetadataTargets(t *testing.T) {
+	seedSign(t)
+	base := "https://cdn.115.com/hls/index.m3u8"
+	manifest := strings.Join([]string{
+		"#EXTM3U",
+		"http://127.0.0.1:5244/api/admin/storage/list",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://100.100.100.200/latest/meta-data/",
+		"file:///etc/passwd",
+	}, "\n")
+	out := rewriteM3U8(manifest, base, testAPIURL)
+	if strings.Contains(out, videoProxyPath) {
+		t.Fatalf("rewriteM3U8 signed private/metadata/non-http URLs:\n%s", out)
+	}
+}
