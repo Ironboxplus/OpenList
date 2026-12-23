@@ -173,3 +173,58 @@ func TestTransferCoordinatorIsolatesConcurrentGroupsToSameDstDir(t *testing.T) {
 		t.Fatalf("after op B done: doneA=%d doneB=%d, want 1/1", doneA, doneB)
 	}
 }
+
+func TestTransferCoordinatorSkipsSrcRemoveOnFailureAndSupportsNeutralHolder(t *testing.T) {
+	ctx := context.Background()
+
+	// 1) Neutral holder (e.g. dir-listing parent) + all children fail -> onCompletion never runs.
+	var called int
+	c1 := NewTaskGroupCoordinator("test-holder-fail", func(_ context.Context, _ string, _ ...any) { called++ })
+	c1.AddTask("g1", SrcPathToRemove("/src/dir"))
+	c1.AddTask("g1", nil)
+	c1.ReleaseHolder(ctx, "g1")
+	c1.Done(ctx, "g1", false)
+	if called != 0 {
+		t.Fatalf("onCompletion ran %d times when only holder succeeded and child failed, want 0", called)
+	}
+
+	// 2) Partial failure: 1 child succeeds, 1 fails -> OnDone runs, SrcPathToRemove is stripped.
+	var gotRemove, gotDone int
+	c2 := NewTaskGroupCoordinator("test-partial", func(_ context.Context, _ string, payloads ...any) {
+		for _, p := range payloads {
+			switch p.(type) {
+			case SrcPathToRemove:
+				gotRemove++
+			case OnDone:
+				gotDone++
+			}
+		}
+	})
+	c2.AddTask("g2", SrcPathToRemove("/src/dir"))
+	c2.AppendPayload("g2", OnDone(func(context.Context) {}))
+	c2.AddTask("g2", nil)
+	c2.AddTask("g2", nil)
+	c2.ReleaseHolder(ctx, "g2")
+	c2.Done(ctx, "g2", true)
+	c2.Done(ctx, "g2", false)
+	if gotDone != 1 || gotRemove != 0 {
+		t.Fatalf("partial failure: gotDone=%d gotRemove=%d, want 1/0", gotDone, gotRemove)
+	}
+
+	// 3) Full success with neutral holder -> SrcPathToRemove is preserved.
+	var gotRemoveOK int
+	c3 := NewTaskGroupCoordinator("test-all-ok", func(_ context.Context, _ string, payloads ...any) {
+		for _, p := range payloads {
+			if _, ok := p.(SrcPathToRemove); ok {
+				gotRemoveOK++
+			}
+		}
+	})
+	c3.AddTask("g3", SrcPathToRemove("/src/dir"))
+	c3.AddTask("g3", nil)
+	c3.ReleaseHolder(ctx, "g3")
+	c3.Done(ctx, "g3", true)
+	if gotRemoveOK != 1 {
+		t.Fatalf("all-success with neutral holder: gotRemoveOK=%d, want 1", gotRemoveOK)
+	}
+}

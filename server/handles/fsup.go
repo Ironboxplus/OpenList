@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
@@ -44,12 +45,15 @@ func sanitizeBatchHeader(raw string, maxLen int) string {
 	}
 	s := strings.TrimSpace(b.String())
 	if maxLen > 0 && len(s) > maxLen {
-		// Trim cleanly on UTF-8 rune boundary.
-		runes := []rune(s)
-		for len(string(runes)) > maxLen && len(runes) > 0 {
-			runes = runes[:len(runes)-1]
+		n := 0
+		for _, r := range s {
+			rl := utf8.RuneLen(r)
+			if n+rl > maxLen {
+				break
+			}
+			n += rl
 		}
-		s = string(runes)
+		s = s[:n]
 	}
 	return s
 }

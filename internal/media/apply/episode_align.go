@@ -42,10 +42,16 @@ func buildEpisodeLookup(localKeys [][2]int, info []scraper.EpisodeInfo) map[[2]i
 
 	provEps := map[int][]scraper.EpisodeInfo{}
 	provMax := map[int]int{}
+	provSeen := map[[2]int]struct{}{}
 	for _, e := range info {
 		if e.Season < 1 || e.Episode < 1 {
 			continue
 		}
+		k := [2]int{e.Season, e.Episode}
+		if _, dup := provSeen[k]; dup {
+			continue
+		}
+		provSeen[k] = struct{}{}
 		provEps[e.Season] = append(provEps[e.Season], e)
 		if e.Episode > provMax[e.Season] {
 			provMax[e.Season] = e.Episode
@@ -113,10 +119,18 @@ func alignRegularSeasons(
 	provEps map[int][]scraper.EpisodeInfo,
 	direct map[[2]int]scraper.EpisodeInfo,
 ) (map[[2]int]scraper.EpisodeInfo, int, bool) {
-	// Require local seasons to start at season 1 and provider to start at season 1
-	// so partial mid-series folders (e.g. only S04+S05) are never mis-anchored.
-	if localSeasons[0] != 1 || provSeasons[0] != 1 {
-		return nil, 0, false
+	// Require contiguous seasons 1..L and 1..P so missing middle seasons
+	// (e.g. local S01, S02, S04 without S03) or partial mid-series folders
+	// are never shifted onto the wrong provider season.
+	for i, s := range localSeasons {
+		if s != i+1 {
+			return nil, 0, false
+		}
+	}
+	for j, s := range provSeasons {
+		if s != j+1 {
+			return nil, 0, false
+		}
 	}
 
 	L := len(localSeasons)

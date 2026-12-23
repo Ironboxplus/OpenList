@@ -29,13 +29,14 @@ import (
 
 type TransferTask struct {
 	fs.TaskData
-	DeletePolicy DeletePolicy `json:"delete_policy"`
-	Url          string       `json:"url"`
-	groupID      string       `json:"-"`
-	coordDone    atomic.Bool  `json:"-"`
+	DeletePolicy    DeletePolicy `json:"delete_policy"`
+	Url             string       `json:"url"`
+	groupID         string       `json:"-"`
+	coordDone       atomic.Bool  `json:"-"`
+	spawnedChildren bool         `json:"-"`
 }
 
-func (t *TransferTask) finishCoord(ctx context.Context, success bool) {
+func (t *TransferTask) finishCoord(ctx context.Context, neutral, success bool) {
 	if t.groupID == "" || !t.coordDone.CompareAndSwap(false, true) {
 		return
 	}
@@ -44,10 +45,17 @@ func (t *TransferTask) finishCoord(ctx context.Context, success bool) {
 	} else {
 		ctx = context.WithoutCancel(ctx)
 	}
-	task_group.TransferCoordinator.Done(ctx, t.groupID, success)
+	if neutral {
+		task_group.TransferCoordinator.ReleaseHolder(ctx, t.groupID)
+	} else {
+		task_group.TransferCoordinator.Done(ctx, t.groupID, success)
+	}
 }
 
 func (t *TransferTask) Run() error {
+	t.MarkRunStart()
+	defer t.MarkRunEnd()
+	t.spawnedChildren = false
 	if t.SrcStorage == nil && t.SrcStorageMp != "" {
 		if srcStorage, _, err := op.GetStorageAndActualPath(t.SrcStorageMp); err == nil {
 			t.SrcStorage = srcStorage
@@ -111,23 +119,26 @@ func (t *TransferTask) OnSucceeded() {
 			removeObjTemp(t)
 		}
 	}
-	t.finishCoord(t.Ctx(), true)
+	t.finishCoord(t.Ctx(), t.spawnedChildren, true)
 }
 
 func (t *TransferTask) OnFailed() {
-	if t.DeletePolicy == DeleteOnUploadFailed || t.DeletePolicy == DeleteAlways {
+	if !t.IsRestarting() && (t.DeletePolicy == DeleteOnUploadFailed || t.DeletePolicy == DeleteAlways) {
 		if t.SrcStorage == nil {
 			removeStdTemp(t)
 		} else {
 			removeObjTemp(t)
 		}
 	}
-	t.finishCoord(t.Ctx(), false)
+	t.finishCoord(t.Ctx(), false, false)
 }
 
 func (t *TransferTask) Cancel() {
+	prevState := t.GetState()
 	t.TaskData.Cancel()
-	t.finishCoord(t.Ctx(), false)
+	if prevState == tache.StatePending || prevState == tache.StateWaitingRetry {
+		go t.finishCoord(t.Ctx(), false, false)
+	}
 }
 
 func (t *TransferTask) SetRetry(retry int, maxRetry int) {
@@ -219,6 +230,7 @@ func transferStdPath(t *TransferTask) error {
 				DeletePolicy: t.DeletePolicy,
 			}
 			child.EnsureCreatedAt()
+			t.spawnedChildren = true
 			task_group.TransferCoordinator.AddTask(t.groupID, nil)
 			TransferTaskManager.Add(child)
 		}
@@ -373,6 +385,7 @@ func transferObjPath(t *TransferTask) error {
 				DeletePolicy: t.DeletePolicy,
 			}
 			child.EnsureCreatedAt()
+			t.spawnedChildren = true
 			task_group.TransferCoordinator.AddTask(t.groupID, nil)
 			TransferTaskManager.Add(child)
 		}

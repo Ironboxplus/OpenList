@@ -45,12 +45,13 @@ const (
 
 type FileTransferTask struct {
 	TaskData
-	TaskType  taskType
-	groupID   string
-	coordDone atomic.Bool
+	TaskType        taskType
+	groupID         string
+	coordDone       atomic.Bool
+	spawnedChildren bool
 }
 
-func (t *FileTransferTask) finishCoord(ctx context.Context, success bool) {
+func (t *FileTransferTask) finishCoord(ctx context.Context, neutral, success bool) {
 	if t.groupID == "" || !t.coordDone.CompareAndSwap(false, true) {
 		return
 	}
@@ -59,7 +60,11 @@ func (t *FileTransferTask) finishCoord(ctx context.Context, success bool) {
 	} else {
 		ctx = context.WithoutCancel(ctx)
 	}
-	task_group.TransferCoordinator.Done(ctx, t.groupID, success)
+	if neutral {
+		task_group.TransferCoordinator.ReleaseHolder(ctx, t.groupID)
+	} else {
+		task_group.TransferCoordinator.Done(ctx, t.groupID, success)
+	}
 }
 
 func (t *FileTransferTask) GetName() string {
@@ -67,6 +72,9 @@ func (t *FileTransferTask) GetName() string {
 }
 
 func (t *FileTransferTask) Run() error {
+	t.MarkRunStart()
+	defer t.MarkRunEnd()
+	t.spawnedChildren = false
 	if t.SrcStorage == nil {
 		if srcStorage, _, err := op.GetStorageAndActualPath(t.SrcStorageMp); err == nil {
 			t.SrcStorage = srcStorage
@@ -84,6 +92,7 @@ func (t *FileTransferTask) Run() error {
 	t.SetStartTime(time.Now())
 	defer func() { t.SetEndTime(time.Now()) }()
 	return t.RunWithNextTaskCallback(func(nextTask *FileTransferTask) error {
+		t.spawnedChildren = true
 		task_group.TransferCoordinator.AddTask(t.groupID, nil)
 		if t.TaskType == copy || t.TaskType == merge {
 			CopyTaskManager.Add(nextTask)
@@ -95,16 +104,19 @@ func (t *FileTransferTask) Run() error {
 }
 
 func (t *FileTransferTask) OnSucceeded() {
-	t.finishCoord(t.Ctx(), true)
+	t.finishCoord(t.Ctx(), t.spawnedChildren, true)
 }
 
 func (t *FileTransferTask) OnFailed() {
-	t.finishCoord(t.Ctx(), false)
+	t.finishCoord(t.Ctx(), false, false)
 }
 
 func (t *FileTransferTask) Cancel() {
+	prevState := t.GetState()
 	t.TaskData.Cancel()
-	t.finishCoord(t.Ctx(), false)
+	if prevState == tache.StatePending || prevState == tache.StateWaitingRetry {
+		go t.finishCoord(t.Ctx(), false, false)
+	}
 }
 
 func (t *FileTransferTask) SetRetry(retry int, maxRetry int) {

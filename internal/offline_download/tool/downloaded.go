@@ -62,6 +62,6 @@ func (t *DownloadTask) transferThen(queue func(coordGroup string) error) error {
 	dstFull := stdpath.Join(storage.GetStorage().MountPath, actual)
 	task_group.TransferCoordinator.AddTask(coordGroup, task_group.DstDir(dstFull))
 	task_group.TransferCoordinator.AppendPayload(coordGroup, task_group.OnDone(t.downloaded))
-	defer task_group.TransferCoordinator.Done(context.WithoutCancel(t.Ctx()), coordGroup, false)
+	defer task_group.TransferCoordinator.ReleaseHolder(context.WithoutCancel(t.Ctx()), coordGroup)
 	return queue(coordGroup)
 }

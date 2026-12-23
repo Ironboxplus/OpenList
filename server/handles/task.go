@@ -154,39 +154,129 @@ func getBatchHandler[T task.TaskExtensionInfo](manager task.Manager[T], callback
 
 var restartCancelWait = 2 * time.Second
 
-func restartSingleTask[T task.TaskExtensionInfo](ctx context.Context, manager task.Manager[T], t T) string {
-	state := t.GetState()
-	if state == tache.StateSucceeded {
-		return "task already succeeded"
+type restartableTask interface {
+	SetRestarting(bool)
+	IsSettledForRestart(hasOnFailed bool) bool
+	ResetCtxForRestart()
+}
+
+type restartCheckTask interface {
+	CanRestart() error
+}
+
+func restartTasksBatch[T task.TaskExtensionInfo](ctx context.Context, manager task.Manager[T], tasks []T) map[string]string {
+	retErrs := make(map[string]string)
+	type pendingItem struct {
+		t           T
+		id          string
+		hasOnFailed bool
 	}
-	if state != tache.StateCanceled && state != tache.StateFailed {
-		manager.Cancel(t.GetID())
+	var waiting []pendingItem
+	var ready []T
+
+	// Pass 1: validate states and cancel all active tasks concurrently so N tasks
+	// unwind in parallel under a single shared deadline.
+	for _, t := range tasks {
+		id := t.GetID()
+		if chk, ok := any(t).(restartCheckTask); ok {
+			if err := chk.CanRestart(); err != nil {
+				retErrs[id] = err.Error()
+				continue
+			}
+		}
+		state := t.GetState()
+		switch state {
+		case tache.StateSucceeded:
+			retErrs[id] = "task already succeeded"
+		case tache.StatePending:
+			// Already queued to run; canceling a queued task while workers are busy
+			// would leave it stuck canceling until popped.
+			continue
+		case tache.StateCanceled, tache.StateFailed:
+			_, hasOnFailed := any(t).(tache.OnFailed)
+			if r, ok := any(t).(restartableTask); ok && !r.IsSettledForRestart(hasOnFailed) {
+				r.SetRestarting(true)
+				waiting = append(waiting, pendingItem{t: t, id: id, hasOnFailed: hasOnFailed})
+			} else {
+				ready = append(ready, t)
+			}
+		default:
+			if r, ok := any(t).(restartableTask); ok {
+				r.SetRestarting(true)
+			}
+			manager.Cancel(id)
+			_, hasOnFailed := any(t).(tache.OnFailed)
+			waiting = append(waiting, pendingItem{t: t, id: id, hasOnFailed: hasOnFailed})
+		}
+	}
+
+	// Pass 2: wait for all canceled workers (including OnFailed hooks and tache's
+	// final SetState) to finish under one shared deadline before retrying.
+	if len(waiting) > 0 {
 		deadline := time.NewTimer(restartCancelWait)
-		tick := time.NewTicker(20 * time.Millisecond)
+		tick := time.NewTicker(15 * time.Millisecond)
 		defer deadline.Stop()
 		defer tick.Stop()
-		for {
-			s := t.GetState()
-			if s == tache.StateCanceled || s == tache.StateFailed {
-				break
+		remaining := waiting
+		for len(remaining) > 0 {
+			var next []pendingItem
+			for _, item := range remaining {
+				s := item.t.GetState()
+				if s == tache.StateSucceeded {
+					if r, ok := any(item.t).(restartableTask); ok {
+						r.SetRestarting(false)
+					}
+					retErrs[item.id] = "task already succeeded"
+					continue
+				}
+				settled := false
+				if r, ok := any(item.t).(restartableTask); ok {
+					settled = r.IsSettledForRestart(item.hasOnFailed)
+				} else {
+					settled = s == tache.StateCanceled || s == tache.StateFailed
+				}
+				if settled {
+					if r, ok := any(item.t).(restartableTask); ok {
+						r.SetRestarting(false)
+					}
+					ready = append(ready, item.t)
+				} else {
+					next = append(next, item)
+				}
 			}
-			if s == tache.StateSucceeded {
-				return "task already succeeded"
+			remaining = next
+			if len(remaining) == 0 {
+				break
 			}
 			select {
 			case <-ctx.Done():
-				return "restart timed out waiting for cancel"
+				for _, item := range remaining {
+					if r, ok := any(item.t).(restartableTask); ok {
+						r.SetRestarting(false)
+					}
+					retErrs[item.id] = "restart timed out waiting for cancel"
+				}
+				remaining = nil
 			case <-deadline.C:
-				return "task is still canceling, retry shortly"
+				for _, item := range remaining {
+					if r, ok := any(item.t).(restartableTask); ok {
+						r.SetRestarting(false)
+					}
+					retErrs[item.id] = "task is still canceling, retry shortly"
+				}
+				remaining = nil
 			case <-tick.C:
 			}
 		}
 	}
-	if r, ok := any(t).(interface{ ResetCtxForRestart() }); ok {
-		r.ResetCtxForRestart()
+
+	for _, t := range ready {
+		if r, ok := any(t).(restartableTask); ok {
+			r.ResetCtxForRestart()
+		}
+		manager.Retry(t.GetID())
 	}
-	manager.Retry(t.GetID())
-	return ""
+	return retErrs
 }
 
 func taskRoute[T task.TaskExtensionInfo](g *gin.RouterGroup, manager task.Manager[T]) {
@@ -251,15 +341,17 @@ func taskRoute[T task.TaskExtensionInfo](g *gin.RouterGroup, manager task.Manage
 			return
 		}
 		retErrs := make(map[string]string)
+		var owned []T
 		for _, tid := range tids {
 			t, ok := manager.GetByID(tid)
 			if !ok || !isTaskOwner(t, isAdmin, uid) {
 				retErrs[tid] = "task not found"
 				continue
 			}
-			if msg := restartSingleTask(c.Request.Context(), manager, t); msg != "" {
-				retErrs[tid] = msg
-			}
+			owned = append(owned, t)
+		}
+		for tid, msg := range restartTasksBatch(c.Request.Context(), manager, owned) {
+			retErrs[tid] = msg
 		}
 		common.SuccessResp(c, retErrs)
 	})

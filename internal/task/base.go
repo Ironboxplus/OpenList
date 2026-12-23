@@ -2,6 +2,8 @@ package task
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
@@ -49,6 +51,85 @@ type TaskExtension struct {
 	EndTime    *time.Time `json:"end_time,omitempty"`
 	TotalBytes int64
 	ApiUrl     string
+
+	stateMu     sync.Mutex  `json:"-"`
+	sawFailing  bool        `json:"-"`
+	execSettled bool        `json:"-"`
+	inRun       atomic.Bool `json:"-"`
+	ranOnce     atomic.Bool `json:"-"`
+	restarting  atomic.Bool `json:"-"`
+}
+
+func (t *TaskExtension) SetState(state tache.State) {
+	t.stateMu.Lock()
+	switch state {
+	case tache.StateRunning:
+		t.sawFailing = false
+		t.execSettled = false
+	case tache.StateFailing:
+		t.sawFailing = true
+	case tache.StateCanceled, tache.StateFailed:
+		if t.sawFailing {
+			t.execSettled = true
+		}
+	case tache.StateSucceeded:
+		t.execSettled = true
+	case tache.StateWaitingRetry:
+		t.sawFailing = false
+		t.execSettled = false
+		t.ranOnce.Store(false)
+	}
+	t.Base.SetState(state)
+	t.stateMu.Unlock()
+}
+
+func (t *TaskExtension) GetState() tache.State {
+	t.stateMu.Lock()
+	s := t.Base.GetState()
+	t.stateMu.Unlock()
+	return s
+}
+
+func (t *TaskExtension) Cancel() {
+	t.stateMu.Lock()
+	t.Base.Cancel()
+	t.stateMu.Unlock()
+}
+
+func (t *TaskExtension) MarkRunStart() {
+	t.ranOnce.Store(true)
+	t.inRun.Store(true)
+}
+
+func (t *TaskExtension) MarkRunEnd() {
+	t.inRun.Store(false)
+}
+
+func (t *TaskExtension) SetRestarting(v bool) {
+	t.restarting.Store(v)
+}
+
+func (t *TaskExtension) IsRestarting() bool {
+	return t.restarting.Load()
+}
+
+// IsSettledForRestart reports whether any prior worker execution (including
+// OnFailed hooks and tache/worker.go's final SetState(finalState)) has finished.
+func (t *TaskExtension) IsSettledForRestart(hasOnFailed bool) bool {
+	t.stateMu.Lock()
+	s := t.Base.GetState()
+	settled := t.execSettled
+	t.stateMu.Unlock()
+	if s != tache.StateCanceled && s != tache.StateFailed {
+		return false
+	}
+	if t.inRun.Load() {
+		return false
+	}
+	if hasOnFailed && t.ranOnce.Load() && !settled {
+		return false
+	}
+	return true
 }
 
 func (t *TaskExtension) SetCtx(ctx context.Context) {

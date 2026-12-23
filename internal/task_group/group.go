@@ -55,17 +55,46 @@ func (tgc *TaskGroupCoordinator) AppendPayload(groupID string, payload any) {
 	tgc.groupPayloads[groupID] = append(tgc.groupPayloads[groupID], payload)
 }
 
+type skipOnFailurePayload interface {
+	SkipOnGroupFailure() bool
+}
+
+func filterPayloadsOnFailure(payloads []any) []any {
+	out := make([]any, 0, len(payloads))
+	for _, p := range payloads {
+		if s, ok := p.(skipOnFailurePayload); ok && s.SkipOnGroupFailure() {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 func (tgc *TaskGroupCoordinator) Done(ctx context.Context, groupID string, success bool) {
+	tgc.complete(ctx, groupID, true, success)
+}
+
+// ReleaseHolder decrements pending without recording either a success or a
+// failure. Used by holder tasks (such as directory-listing parents that spawned
+// child transfer tasks, or DownloadTask.transferThen) so only real file
+// transfers decide hasSuccess and hasFailure.
+func (tgc *TaskGroupCoordinator) ReleaseHolder(ctx context.Context, groupID string) {
+	tgc.complete(ctx, groupID, false, false)
+}
+
+func (tgc *TaskGroupCoordinator) complete(ctx context.Context, groupID string, recordOutcome, success bool) {
 	tgc.mu.Lock()
 	defer tgc.mu.Unlock()
 	state, ok := tgc.groupStates[groupID]
 	if !ok || state.pending == 0 {
 		return
 	}
-	if success {
-		state.hasSuccess = true
-	} else {
-		state.hasFailure = true
+	if recordOutcome {
+		if success {
+			state.hasSuccess = true
+		} else {
+			state.hasFailure = true
+		}
 	}
 	logrus.Debugf("Done:%s ,state=%+v", groupID, state)
 	if state.pending == 1 {
@@ -73,6 +102,9 @@ func (tgc *TaskGroupCoordinator) Done(ctx context.Context, groupID string, succe
 		delete(tgc.groupStates, groupID)
 		delete(tgc.groupPayloads, groupID)
 		if tgc.onCompletion != nil && state.hasSuccess {
+			if state.hasFailure {
+				payloads = filterPayloadsOnFailure(payloads)
+			}
 			logrus.Debugf("OnCompletion:%s", groupID)
 			tgc.mu.Unlock()
 			tgc.onCompletion(ctx, groupID, payloads...)

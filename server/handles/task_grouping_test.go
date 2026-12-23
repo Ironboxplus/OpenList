@@ -27,10 +27,35 @@ type stubHandleTask struct {
 func (s *stubHandleTask) GetName() string   { return s.name }
 func (s *stubHandleTask) GetStatus() string { return "running" }
 func (s *stubHandleTask) Run() error {
+	s.MarkRunStart()
+	defer s.MarkRunEnd()
 	if s.runFn != nil {
 		return s.runFn(s)
 	}
 	return nil
+}
+
+type stubHookedTask struct {
+	task.TaskExtension
+	name       string
+	runFn      func(*stubHookedTask) error
+	onFailedFn func(*stubHookedTask)
+}
+
+func (s *stubHookedTask) GetName() string   { return s.name }
+func (s *stubHookedTask) GetStatus() string { return "running" }
+func (s *stubHookedTask) Run() error {
+	s.MarkRunStart()
+	defer s.MarkRunEnd()
+	if s.runFn != nil {
+		return s.runFn(s)
+	}
+	return nil
+}
+func (s *stubHookedTask) OnFailed() {
+	if s.onFailedFn != nil {
+		s.onFailedFn(s)
+	}
 }
 
 func TestTaskRouteNilCreatorDoesNotPanicAndExposesGroupAndRestartSome(t *testing.T) {
@@ -189,5 +214,75 @@ func TestParseUploadBatchGroupSanitizesHeaders(t *testing.T) {
 	c2.Request.Header.Set("File-Batch-Name", "ignored-without-id")
 	if parseUploadBatchGroup(c2) != nil {
 		t.Fatal("expected nil TaskGroup without File-Batch-Id")
+	}
+}
+
+func TestTaskRestartSomeWaitsForSlowOnFailedHookWithoutOverlap(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevConf := conf.Conf
+	conf.Conf = conf.DefaultConfig(t.TempDir())
+	conf.Conf.Tasks.AllowRetryCanceled = false
+	t.Cleanup(func() { conf.Conf = prevConf })
+
+	mgr := tache.NewManager[*stubHookedTask](tache.WithWorks(2))
+	owner := &model.User{ID: 7, Username: "bob", Role: model.GENERAL}
+
+	started1 := make(chan struct{})
+	var attempts atomic.Int32
+	var onFailedFinished atomic.Bool
+	var sawRestartingInOnFailed atomic.Bool
+	var overlapDetected atomic.Bool
+
+	tsk := &stubHookedTask{
+		TaskExtension: task.TaskExtension{Creator: owner},
+		name:          "slow-onfailed-task",
+		runFn: func(s *stubHookedTask) error {
+			n := attempts.Add(1)
+			if n == 1 {
+				close(started1)
+				<-s.Ctx().Done()
+				return s.Ctx().Err()
+			}
+			// Attempt 2 must NOT begin until attempt 1's OnFailed hook has completed.
+			if !onFailedFinished.Load() {
+				overlapDetected.Store(true)
+			}
+			return nil
+		},
+		onFailedFn: func(s *stubHookedTask) {
+			if s.IsRestarting() {
+				sawRestartingInOnFailed.Store(true)
+			}
+			time.Sleep(80 * time.Millisecond)
+			onFailedFinished.Store(true)
+		},
+	}
+	mgr.Add(tsk)
+
+	select {
+	case <-started1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("attempt 1 did not start")
+	}
+
+	errs := restartTasksBatch(context.Background(), mgr, []*stubHookedTask{tsk})
+	if len(errs) != 0 {
+		t.Fatalf("restartTasksBatch errors = %v, want empty", errs)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if tsk.GetState() == tache.StateSucceeded {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if overlapDetected.Load() {
+		t.Fatal("attempt 2 started before attempt 1's OnFailed hook completed")
+	}
+	if !sawRestartingInOnFailed.Load() {
+		t.Fatal("expected IsRestarting()==true inside OnFailed during restart_some")
+	}
+	if tsk.GetState() != tache.StateSucceeded || attempts.Load() < 2 {
+		t.Fatalf("final state=%v attempts=%d, want StateSucceeded & attempts>=2", tsk.GetState(), attempts.Load())
 	}
 }

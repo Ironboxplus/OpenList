@@ -51,6 +51,8 @@ func (t *UploadTask) GetStatus() string {
 }
 
 func (t *UploadTask) Run() error {
+	t.MarkRunStart()
+	defer t.MarkRunEnd()
 	t.ClearEndTime()
 	t.SetStartTime(time.Now())
 	defer func() { t.SetEndTime(time.Now()) }()
@@ -66,8 +68,11 @@ func (t *UploadTask) OnFailed() {
 }
 
 func (t *UploadTask) Cancel() {
+	prevState := t.GetState()
 	t.TaskExtension.Cancel()
-	t.finishCoord(t.Ctx(), false)
+	if prevState == tache.StatePending || prevState == tache.StateWaitingRetry {
+		go t.finishCoord(t.Ctx(), false)
+	}
 }
 
 func (t *UploadTask) SetRetry(retry int, maxRetry int) {

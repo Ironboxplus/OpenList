@@ -39,6 +39,8 @@ func (t *ArchiveDownloadTask) GetName() string {
 }
 
 func (t *ArchiveDownloadTask) Run() error {
+	t.MarkRunStart()
+	defer t.MarkRunEnd()
 	if t.SrcStorage == nil {
 		if srcStorage, _, err := op.GetStorageAndActualPath(t.SrcStorageMp); err == nil {
 			t.SrcStorage = srcStorage
@@ -134,20 +136,28 @@ var ArchiveDownloadTaskManager *tache.Manager[*ArchiveDownloadTask]
 
 type ArchiveContentUploadTask struct {
 	task.TaskExtension
-	status        string
-	ObjName       string
-	InPlace       bool
-	FilePath      string
-	DstActualPath string
-	dstStorage    driver.Driver
-	DstStorageMp  string
-	finalized     bool
-	groupID       string
-	overwrite     bool
-	coordDone     atomic.Bool
+	status          string
+	ObjName         string
+	InPlace         bool
+	FilePath        string
+	DstActualPath   string
+	dstStorage      driver.Driver
+	DstStorageMp    string
+	finalized       bool
+	groupID         string
+	overwrite       bool
+	coordDone       atomic.Bool
+	spawnedChildren bool
 }
 
-func (t *ArchiveContentUploadTask) finishCoord(ctx context.Context, success bool) {
+func (t *ArchiveContentUploadTask) CanRestart() error {
+	if t.finalized {
+		return fmt.Errorf("archive temp file already removed")
+	}
+	return nil
+}
+
+func (t *ArchiveContentUploadTask) finishCoord(ctx context.Context, neutral, success bool) {
 	if t.groupID == "" || !t.coordDone.CompareAndSwap(false, true) {
 		return
 	}
@@ -156,7 +166,11 @@ func (t *ArchiveContentUploadTask) finishCoord(ctx context.Context, success bool
 	} else {
 		ctx = context.WithoutCancel(ctx)
 	}
-	task_group.TransferCoordinator.Done(ctx, t.groupID, success)
+	if neutral {
+		task_group.TransferCoordinator.ReleaseHolder(ctx, t.groupID)
+	} else {
+		task_group.TransferCoordinator.Done(ctx, t.groupID, success)
+	}
 }
 
 func (t *ArchiveContentUploadTask) GetName() string {
@@ -168,10 +182,14 @@ func (t *ArchiveContentUploadTask) GetStatus() string {
 }
 
 func (t *ArchiveContentUploadTask) Run() error {
+	t.MarkRunStart()
+	defer t.MarkRunEnd()
+	t.spawnedChildren = false
 	t.ClearEndTime()
 	t.SetStartTime(time.Now())
 	defer func() { t.SetEndTime(time.Now()) }()
 	return t.RunWithNextTaskCallback(func(nextTsk *ArchiveContentUploadTask) error {
+		t.spawnedChildren = true
 		task_group.TransferCoordinator.AddTask(t.groupID, nil)
 		ArchiveContentUploadTaskManager.Add(nextTsk)
 		return nil
@@ -179,11 +197,11 @@ func (t *ArchiveContentUploadTask) Run() error {
 }
 
 func (t *ArchiveContentUploadTask) OnSucceeded() {
-	t.finishCoord(t.Ctx(), true)
+	t.finishCoord(t.Ctx(), t.spawnedChildren, true)
 }
 
 func (t *ArchiveContentUploadTask) OnFailed() {
-	t.finishCoord(t.Ctx(), false)
+	t.finishCoord(t.Ctx(), false, false)
 }
 
 func (t *ArchiveContentUploadTask) SetRetry(retry int, maxRetry int) {
@@ -289,9 +307,12 @@ func (t *ArchiveContentUploadTask) RunWithNextTaskCallback(f func(nextTask *Arch
 }
 
 func (t *ArchiveContentUploadTask) Cancel() {
+	prevState := t.GetState()
 	t.TaskExtension.Cancel()
-	t.finishCoord(t.Ctx(), false)
-	if !conf.Conf.Tasks.AllowRetryCanceled {
+	if prevState == tache.StatePending || prevState == tache.StateWaitingRetry {
+		go t.finishCoord(t.Ctx(), false, false)
+	}
+	if !conf.Conf.Tasks.AllowRetryCanceled && !t.IsRestarting() {
 		t.deleteSrcFile()
 	}
 }

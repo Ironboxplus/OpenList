@@ -19,6 +19,10 @@ import (
 
 type SrcPathToRemove string
 
+// SkipOnGroupFailure prevents deleting source files/directories when any
+// transfer in the same Move coordinator group failed or was canceled.
+func (SrcPathToRemove) SkipOnGroupFailure() bool { return true }
+
 // DstDir carries the target VFS directory when groupID is an opaque per-operation
 // UUID rather than the destination path itself, isolating concurrent operations
 // that write into the same directory.

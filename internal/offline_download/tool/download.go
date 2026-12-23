@@ -15,6 +15,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/task"
 	"github.com/OpenListTeam/OpenList/v4/internal/task_group"
 	"github.com/OpenListTeam/tache"
+	"github.com/google/uuid"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 )
@@ -36,6 +37,8 @@ type DownloadTask struct {
 var completedOfflineTaskCleanupDelay = time.Second
 
 func (t *DownloadTask) Run() error {
+	t.MarkRunStart()
+	defer t.MarkRunEnd()
 	t.ClearEndTime()
 	t.SetStartTime(time.Now())
 	defer func() { t.SetEndTime(time.Now()) }()
@@ -226,8 +229,8 @@ func (t *DownloadTask) queueTransfers(coordGroup string) error {
 			tsk.groupID = coordGroup
 			task_group.TransferCoordinator.AddTask(tsk.groupID, nil)
 		} else {
-			tsk.groupID = path.Join(tsk.DstStorageMp, tsk.DstActualPath)
-			task_group.TransferCoordinator.AddTask(tsk.groupID, nil)
+			tsk.groupID = uuid.NewString()
+			task_group.TransferCoordinator.AddTask(tsk.groupID, task_group.DstDir(path.Join(tsk.DstStorageMp, tsk.DstActualPath)))
 		}
 		TransferTaskManager.Add(tsk)
 		return nil

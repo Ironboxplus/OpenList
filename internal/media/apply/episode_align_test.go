@@ -239,4 +239,31 @@ func TestBuildEpisodeLookupMergedSeasonsAndStandalone(t *testing.T) {
 	if single[[2]int{6, 1}].Title != "SBR-1" {
 		t.Fatalf("standalone S06E01 got %q, want SBR-1", single[[2]int{6, 1}].Title)
 	}
+
+	// Non-contiguous local seasons (missing middle season S03) must NOT shift S04 onto TMDB S02.
+	var nonContigProv []scraper.EpisodeInfo
+	for e := 1; e <= 26; e++ {
+		nonContigProv = append(nonContigProv, scraper.EpisodeInfo{Season: 1, Episode: e, Title: fmt.Sprintf("T-S1E%02d", e)})
+	}
+	for e := 1; e <= 48; e++ {
+		nonContigProv = append(nonContigProv, scraper.EpisodeInfo{Season: 2, Episode: e, Title: fmt.Sprintf("T-S2E%02d", e)})
+	}
+	for e := 1; e <= 39; e++ {
+		nonContigProv = append(nonContigProv, scraper.EpisodeInfo{Season: 3, Episode: e, Title: fmt.Sprintf("T-S3E%02d", e)})
+		nonContigProv = append(nonContigProv, scraper.EpisodeInfo{Season: 4, Episode: e, Title: fmt.Sprintf("T-S4E%02d", e)})
+	}
+	var nonContigLocal [][2]int
+	for e := 1; e <= 9; e++ {
+		nonContigLocal = append(nonContigLocal, [2]int{1, e})
+	}
+	for e := 1; e <= 17; e++ {
+		nonContigLocal = append(nonContigLocal, [2]int{2, e})
+	}
+	for e := 1; e <= 40; e++ {
+		nonContigLocal = append(nonContigLocal, [2]int{4, e})
+	}
+	nc := buildEpisodeLookup(nonContigLocal, nonContigProv)
+	if nc[[2]int{4, 1}].Title != "T-S4E01" {
+		t.Fatalf("non-contiguous local S04E01 got %q, want direct T-S4E01 (must not mislabel as S02)", nc[[2]int{4, 1}].Title)
+	}
 }
