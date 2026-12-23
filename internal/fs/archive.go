@@ -10,6 +10,7 @@ import (
 	stdpath "path"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
@@ -22,6 +23,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/task_group"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/OpenListTeam/tache"
+	"github.com/google/uuid"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 )
@@ -56,8 +58,10 @@ func (t *ArchiveDownloadTask) Run() error {
 	if err != nil {
 		return err
 	}
-	uploadTask.groupID = stdpath.Join(uploadTask.DstStorageMp, uploadTask.DstActualPath)
-	task_group.TransferCoordinator.AddTask(uploadTask.groupID, nil)
+	uploadTask.Group = task.CloneGroup(t.Group)
+	uploadTask.EnsureCreatedAt()
+	uploadTask.groupID = uuid.NewString()
+	task_group.TransferCoordinator.AddTask(uploadTask.groupID, task_group.DstDir(stdpath.Join(uploadTask.DstStorageMp, uploadTask.DstActualPath)))
 	ArchiveContentUploadTaskManager.Add(uploadTask)
 	return nil
 }
@@ -140,6 +144,19 @@ type ArchiveContentUploadTask struct {
 	finalized     bool
 	groupID       string
 	overwrite     bool
+	coordDone     atomic.Bool
+}
+
+func (t *ArchiveContentUploadTask) finishCoord(ctx context.Context, success bool) {
+	if t.groupID == "" || !t.coordDone.CompareAndSwap(false, true) {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	} else {
+		ctx = context.WithoutCancel(ctx)
+	}
+	task_group.TransferCoordinator.Done(ctx, t.groupID, success)
 }
 
 func (t *ArchiveContentUploadTask) GetName() string {
@@ -162,11 +179,11 @@ func (t *ArchiveContentUploadTask) Run() error {
 }
 
 func (t *ArchiveContentUploadTask) OnSucceeded() {
-	task_group.TransferCoordinator.Done(context.WithoutCancel(t.Ctx()), t.groupID, true)
+	t.finishCoord(t.Ctx(), true)
 }
 
 func (t *ArchiveContentUploadTask) OnFailed() {
-	task_group.TransferCoordinator.Done(context.WithoutCancel(t.Ctx()), t.groupID, false)
+	t.finishCoord(t.Ctx(), false)
 }
 
 func (t *ArchiveContentUploadTask) SetRetry(retry int, maxRetry int) {
@@ -174,8 +191,9 @@ func (t *ArchiveContentUploadTask) SetRetry(retry int, maxRetry int) {
 	if retry == 0 &&
 		(len(t.groupID) == 0 || // 重启恢复
 			(t.GetErr() == nil && t.GetState() != tache.StatePending)) { // 手动重试
-		t.groupID = stdpath.Join(t.DstStorageMp, t.DstActualPath)
-		task_group.TransferCoordinator.AddTask(t.groupID, nil)
+		t.groupID = uuid.NewString()
+		t.coordDone.Store(false)
+		task_group.TransferCoordinator.AddTask(t.groupID, task_group.DstDir(stdpath.Join(t.DstStorageMp, t.DstActualPath)))
 	}
 }
 
@@ -213,9 +231,10 @@ func (t *ArchiveContentUploadTask) RunWithNextTaskCallback(f func(nextTask *Arch
 				es = stderrors.Join(es, err)
 				continue
 			}
-			err = f(&ArchiveContentUploadTask{
+			child := &ArchiveContentUploadTask{
 				TaskExtension: task.TaskExtension{
 					Creator: t.Creator,
+					Group:   task.CloneGroup(t.Group),
 					ApiUrl:  t.ApiUrl,
 				},
 				ObjName:       entry.Name(),
@@ -226,7 +245,9 @@ func (t *ArchiveContentUploadTask) RunWithNextTaskCallback(f func(nextTask *Arch
 				DstStorageMp:  t.DstStorageMp,
 				groupID:       t.groupID,
 				overwrite:     t.overwrite,
-			})
+			}
+			child.EnsureCreatedAt()
+			err = f(child)
 			if err != nil {
 				es = stderrors.Join(es, err)
 			}
@@ -269,6 +290,7 @@ func (t *ArchiveContentUploadTask) RunWithNextTaskCallback(f func(nextTask *Arch
 
 func (t *ArchiveContentUploadTask) Cancel() {
 	t.TaskExtension.Cancel()
+	t.finishCoord(t.Ctx(), false)
 	if !conf.Conf.Tasks.AllowRetryCanceled {
 		t.deleteSrcFile()
 	}
@@ -377,8 +399,19 @@ func archiveDecompress(ctx context.Context, srcObjPath, dstDirPath string, args 
 			return nil, err
 		}
 	}
+	group := task.GroupFromContext(ctx)
+	if group == nil {
+		group = &task.TaskGroup{
+			ID:   uuid.NewString(),
+			Name: stdpath.Base(srcObjPath),
+			Root: stdpath.Dir(srcObjPath),
+		}
+	}
 	tsk := &ArchiveDownloadTask{
 		TaskData: TaskData{
+			TaskExtension: task.TaskExtension{
+				Group: group,
+			},
 			SrcStorage:    srcStorage,
 			DstStorage:    dstStorage,
 			SrcActualPath: srcObjActualPath,
@@ -388,6 +421,7 @@ func archiveDecompress(ctx context.Context, srcObjPath, dstDirPath string, args 
 		},
 		ArchiveDecompressArgs: args,
 	}
+	tsk.EnsureCreatedAt()
 	if ctx.Value(conf.NoTaskKey) != nil {
 		tsk.Base.SetCtx(ctx)
 		uploadTask, err := tsk.RunWithoutPushUploadTask()
@@ -407,8 +441,8 @@ func archiveDecompress(ctx context.Context, srcObjPath, dstDirPath string, args 
 			return e
 		}
 		uploadTask.Base.SetCtx(ctx)
-		uploadTask.groupID = stdpath.Join(uploadTask.DstStorageMp, uploadTask.DstActualPath)
-		task_group.TransferCoordinator.AddTask(uploadTask.groupID, nil)
+		uploadTask.groupID = uuid.NewString()
+		task_group.TransferCoordinator.AddTask(uploadTask.groupID, task_group.DstDir(stdpath.Join(uploadTask.DstStorageMp, uploadTask.DstActualPath)))
 		err = uploadTask.RunWithNextTaskCallback(callback)
 		task_group.TransferCoordinator.Done(context.WithoutCancel(ctx), uploadTask.groupID, hasSuccess)
 		return nil, err

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
@@ -24,6 +25,46 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/server/common"
 	"github.com/gin-gonic/gin"
 )
+
+func sanitizeBatchHeader(raw string, maxLen int) string {
+	if raw == "" {
+		return ""
+	}
+	decoded, err := url.PathUnescape(raw)
+	if err != nil {
+		decoded = raw
+	}
+	var b strings.Builder
+	b.Grow(len(decoded))
+	for _, r := range decoded {
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	s := strings.TrimSpace(b.String())
+	if maxLen > 0 && len(s) > maxLen {
+		// Trim cleanly on UTF-8 rune boundary.
+		runes := []rune(s)
+		for len(string(runes)) > maxLen && len(runes) > 0 {
+			runes = runes[:len(runes)-1]
+		}
+		s = string(runes)
+	}
+	return s
+}
+
+func parseUploadBatchGroup(c *gin.Context) *task.TaskGroup {
+	id := sanitizeBatchHeader(c.GetHeader("File-Batch-Id"), 128)
+	if id == "" {
+		return nil
+	}
+	return &task.TaskGroup{
+		ID:   id,
+		Name: sanitizeBatchHeader(c.GetHeader("File-Batch-Name"), 256),
+		Root: sanitizeBatchHeader(c.GetHeader("File-Batch-Root"), 1024),
+	}
+}
 
 func getLastModified(c *gin.Context) time.Time {
 	now := time.Now()
@@ -139,7 +180,8 @@ func FsStream(c *gin.Context) {
 	}
 	var t task.TaskExtensionInfo
 	if asTask {
-		t, err = fs.PutAsTask(c.Request.Context(), dir, s)
+		putCtx := task.WithGroup(c.Request.Context(), parseUploadBatchGroup(c))
+		t, err = fs.PutAsTask(putCtx, dir, s)
 	} else {
 		err = fs.PutDirectly(c.Request.Context(), dir, s)
 	}
@@ -268,7 +310,8 @@ func FsForm(c *gin.Context) {
 		s.Reader = struct {
 			io.Reader
 		}{f}
-		t, err = fs.PutAsTask(c.Request.Context(), dir, s)
+		putCtx := task.WithGroup(c.Request.Context(), parseUploadBatchGroup(c))
+		t, err = fs.PutAsTask(putCtx, dir, s)
 	} else {
 		err = fs.PutDirectly(c.Request.Context(), dir, s)
 	}

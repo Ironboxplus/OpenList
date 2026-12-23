@@ -7,6 +7,7 @@ import (
 	"path"
 	stdpath "path"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 
 	_189pc "github.com/OpenListTeam/OpenList/v4/drivers/189pc"
@@ -21,6 +22,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/pkg/torrent"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/OpenListTeam/tache"
+	"github.com/google/uuid"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
 )
@@ -30,6 +32,19 @@ type TransferTask struct {
 	DeletePolicy DeletePolicy `json:"delete_policy"`
 	Url          string       `json:"url"`
 	groupID      string       `json:"-"`
+	coordDone    atomic.Bool  `json:"-"`
+}
+
+func (t *TransferTask) finishCoord(ctx context.Context, success bool) {
+	if t.groupID == "" || !t.coordDone.CompareAndSwap(false, true) {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	} else {
+		ctx = context.WithoutCancel(ctx)
+	}
+	task_group.TransferCoordinator.Done(ctx, t.groupID, success)
 }
 
 func (t *TransferTask) Run() error {
@@ -96,7 +111,7 @@ func (t *TransferTask) OnSucceeded() {
 			removeObjTemp(t)
 		}
 	}
-	task_group.TransferCoordinator.Done(context.WithoutCancel(t.Ctx()), t.groupID, true)
+	t.finishCoord(t.Ctx(), true)
 }
 
 func (t *TransferTask) OnFailed() {
@@ -107,15 +122,21 @@ func (t *TransferTask) OnFailed() {
 			removeObjTemp(t)
 		}
 	}
-	task_group.TransferCoordinator.Done(context.WithoutCancel(t.Ctx()), t.groupID, false)
+	t.finishCoord(t.Ctx(), false)
+}
+
+func (t *TransferTask) Cancel() {
+	t.TaskData.Cancel()
+	t.finishCoord(t.Ctx(), false)
 }
 
 func (t *TransferTask) SetRetry(retry int, maxRetry int) {
 	if retry == 0 &&
 		(len(t.groupID) == 0 || // 重启恢复
 			(t.GetErr() == nil && t.GetState() != tache.StatePending)) { // 手动重试
-		t.groupID = stdpath.Join(t.DstStorageMp, t.DstActualPath)
-		task_group.TransferCoordinator.AddTask(t.groupID, nil)
+		t.groupID = uuid.NewString()
+		t.coordDone.Store(false)
+		task_group.TransferCoordinator.AddTask(t.groupID, task_group.DstDir(stdpath.Join(t.DstStorageMp, t.DstActualPath)))
 	}
 	t.TaskData.SetRetry(retry, maxRetry)
 }
@@ -134,11 +155,15 @@ func transferStd(ctx context.Context, tempDir, dstDirPath string, deletePolicy D
 		return err
 	}
 	taskCreator, _ := ctx.Value(conf.UserKey).(*model.User)
+	group := task.GroupFromContext(ctx)
+	coordGroup := coordGroupFromContext(ctx)
+	dstFull := path.Join(dstStorage.GetStorage().MountPath, dstDirActualPath)
 	for _, entry := range entries {
 		t := &TransferTask{
 			TaskData: fs.TaskData{
 				TaskExtension: task.TaskExtension{
 					Creator: taskCreator,
+					Group:   task.CloneGroup(group),
 					ApiUrl:  conf.GetApiUrl(ctx),
 				},
 				SrcActualPath: stdpath.Join(tempDir, entry.Name()),
@@ -148,8 +173,14 @@ func transferStd(ctx context.Context, tempDir, dstDirPath string, deletePolicy D
 			},
 			DeletePolicy: deletePolicy,
 		}
-		t.groupID = path.Join(t.DstStorageMp, t.DstActualPath)
-		task_group.TransferCoordinator.AddTask(t.groupID, nil)
+		t.EnsureCreatedAt()
+		if coordGroup != "" {
+			t.groupID = coordGroup
+			task_group.TransferCoordinator.AddTask(t.groupID, nil)
+		} else {
+			t.groupID = uuid.NewString()
+			task_group.TransferCoordinator.AddTask(t.groupID, task_group.DstDir(dstFull))
+		}
 		TransferTaskManager.Add(t)
 	}
 	return nil
@@ -171,10 +202,11 @@ func transferStdPath(t *TransferTask) error {
 		task_group.TransferCoordinator.AppendPayload(t.groupID, task_group.DstPathToHook(dstDirActualPath))
 		for _, entry := range entries {
 			srcRawPath := stdpath.Join(t.SrcActualPath, entry.Name())
-			task := &TransferTask{
+			child := &TransferTask{
 				TaskData: fs.TaskData{
 					TaskExtension: task.TaskExtension{
 						Creator: t.Creator,
+						Group:   task.CloneGroup(t.Group),
 						ApiUrl:  t.ApiUrl,
 					},
 					SrcActualPath: srcRawPath,
@@ -186,8 +218,9 @@ func transferStdPath(t *TransferTask) error {
 				groupID:      t.groupID,
 				DeletePolicy: t.DeletePolicy,
 			}
+			child.EnsureCreatedAt()
 			task_group.TransferCoordinator.AddTask(t.groupID, nil)
-			TransferTaskManager.Add(task)
+			TransferTaskManager.Add(child)
 		}
 		t.Status = "src object is dir, added all transfer tasks of files"
 		return nil
@@ -270,11 +303,15 @@ func transferObj(ctx context.Context, tempDir, dstDirPath string, deletePolicy D
 		return errors.WithMessagef(err, "failed list src [%s] objs", tempDir)
 	}
 	taskCreator, _ := ctx.Value(conf.UserKey).(*model.User) // taskCreator is nil when convert failed
+	group := task.GroupFromContext(ctx)
+	coordGroup := coordGroupFromContext(ctx)
+	dstFull := path.Join(dstStorage.GetStorage().MountPath, dstDirActualPath)
 	for _, obj := range objs {
 		t := &TransferTask{
 			TaskData: fs.TaskData{
 				TaskExtension: task.TaskExtension{
 					Creator: taskCreator,
+					Group:   task.CloneGroup(group),
 					ApiUrl:  conf.GetApiUrl(ctx),
 				},
 				SrcActualPath: stdpath.Join(srcObjActualPath, obj.GetName()),
@@ -286,8 +323,14 @@ func transferObj(ctx context.Context, tempDir, dstDirPath string, deletePolicy D
 			},
 			DeletePolicy: deletePolicy,
 		}
-		t.groupID = path.Join(t.DstStorageMp, t.DstActualPath)
-		task_group.TransferCoordinator.AddTask(t.groupID, nil)
+		t.EnsureCreatedAt()
+		if coordGroup != "" {
+			t.groupID = coordGroup
+			task_group.TransferCoordinator.AddTask(t.groupID, nil)
+		} else {
+			t.groupID = uuid.NewString()
+			task_group.TransferCoordinator.AddTask(t.groupID, task_group.DstDir(dstFull))
+		}
 		TransferTaskManager.Add(t)
 	}
 	return nil
@@ -312,11 +355,11 @@ func transferObjPath(t *TransferTask) error {
 				return nil
 			}
 			srcObjPath := stdpath.Join(t.SrcActualPath, obj.GetName())
-			task_group.TransferCoordinator.AddTask(t.groupID, nil)
-			TransferTaskManager.Add(&TransferTask{
+			child := &TransferTask{
 				TaskData: fs.TaskData{
 					TaskExtension: task.TaskExtension{
 						Creator: t.Creator,
+						Group:   task.CloneGroup(t.Group),
 						ApiUrl:  t.ApiUrl,
 					},
 					SrcActualPath: srcObjPath,
@@ -328,7 +371,10 @@ func transferObjPath(t *TransferTask) error {
 				},
 				groupID:      t.groupID,
 				DeletePolicy: t.DeletePolicy,
-			})
+			}
+			child.EnsureCreatedAt()
+			task_group.TransferCoordinator.AddTask(t.groupID, nil)
+			TransferTaskManager.Add(child)
 		}
 		t.Status = "src object is dir, added all transfer tasks of objs"
 		return nil

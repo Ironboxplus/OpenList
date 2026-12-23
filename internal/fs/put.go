@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	stdpath "path"
+	"sync/atomic"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
@@ -16,6 +17,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/task"
 	"github.com/OpenListTeam/OpenList/v4/internal/task_group"
 	"github.com/OpenListTeam/tache"
+	"github.com/google/uuid"
 	"github.com/pkg/errors"
 )
 
@@ -24,6 +26,20 @@ type UploadTask struct {
 	storage          driver.Driver
 	dstDirActualPath string
 	file             model.FileStreamer
+	groupID          string
+	coordDone        atomic.Bool
+}
+
+func (t *UploadTask) finishCoord(ctx context.Context, success bool) {
+	if t.groupID == "" || !t.coordDone.CompareAndSwap(false, true) {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	} else {
+		ctx = context.WithoutCancel(ctx)
+	}
+	task_group.TransferCoordinator.Done(ctx, t.groupID, success)
 }
 
 func (t *UploadTask) GetName() string {
@@ -42,18 +58,25 @@ func (t *UploadTask) Run() error {
 }
 
 func (t *UploadTask) OnSucceeded() {
-	task_group.TransferCoordinator.Done(context.WithoutCancel(t.Ctx()), stdpath.Join(t.storage.GetStorage().MountPath, t.dstDirActualPath), true)
+	t.finishCoord(t.Ctx(), true)
 }
 
 func (t *UploadTask) OnFailed() {
-	task_group.TransferCoordinator.Done(context.WithoutCancel(t.Ctx()), stdpath.Join(t.storage.GetStorage().MountPath, t.dstDirActualPath), false)
+	t.finishCoord(t.Ctx(), false)
+}
+
+func (t *UploadTask) Cancel() {
+	t.TaskExtension.Cancel()
+	t.finishCoord(t.Ctx(), false)
 }
 
 func (t *UploadTask) SetRetry(retry int, maxRetry int) {
 	t.TaskExtension.SetRetry(retry, maxRetry)
 	if retry == 0 &&
 		(t.GetErr() == nil && t.GetState() != tache.StatePending) { // 手动重试
-		task_group.TransferCoordinator.AddTask(stdpath.Join(t.storage.GetStorage().MountPath, t.dstDirActualPath), nil)
+		t.groupID = uuid.NewString()
+		t.coordDone.Store(false)
+		task_group.TransferCoordinator.AddTask(t.groupID, task_group.DstDir(stdpath.Join(t.storage.GetStorage().MountPath, t.dstDirActualPath)))
 	}
 }
 
@@ -80,14 +103,17 @@ func putAsTask(ctx context.Context, dstDirPath string, file model.FileStreamer) 
 	t := &UploadTask{
 		TaskExtension: task.TaskExtension{
 			Creator: taskCreator,
+			Group:   task.GroupFromContext(ctx),
 			ApiUrl:  conf.GetApiUrl(ctx),
 		},
 		storage:          storage,
 		dstDirActualPath: dstDirActualPath,
 		file:             file,
+		groupID:          uuid.NewString(),
 	}
+	t.EnsureCreatedAt()
 	t.SetTotalBytes(file.GetSize())
-	task_group.TransferCoordinator.AddTask(stdpath.Join(storage.GetStorage().MountPath, dstDirActualPath), nil)
+	task_group.TransferCoordinator.AddTask(t.groupID, task_group.DstDir(stdpath.Join(storage.GetStorage().MountPath, dstDirActualPath)))
 	UploadTaskManager.Add(t)
 	return t, nil
 }

@@ -1,6 +1,7 @@
 package handles
 
 import (
+	"context"
 	"math"
 	"time"
 
@@ -25,6 +26,10 @@ type TaskInfo struct {
 	State       tache.State `json:"state"`
 	Status      string      `json:"status"`
 	Progress    float64     `json:"progress"`
+	GroupID     string      `json:"group_id,omitempty"`
+	GroupName   string      `json:"group_name,omitempty"`
+	GroupRoot   string      `json:"group_root,omitempty"`
+	CreatedAt   *time.Time  `json:"created_at,omitempty"`
 	StartTime   *time.Time  `json:"start_time"`
 	EndTime     *time.Time  `json:"end_time"`
 	TotalBytes  int64       `json:"total_bytes"`
@@ -34,35 +39,45 @@ type TaskInfo struct {
 	MediaScan *model.MediaScanJob `json:"media_scan,omitempty"`
 }
 
-func getTaskInfo[T task.TaskExtensionInfo](task T) TaskInfo {
+func getTaskInfo[T task.TaskExtensionInfo](t T) TaskInfo {
 	errMsg := ""
-	if task.GetErr() != nil {
-		errMsg = task.GetErr().Error()
+	if t.GetErr() != nil {
+		errMsg = t.GetErr().Error()
 	}
-	progress := task.GetProgress()
+	progress := t.GetProgress()
 	// if progress is NaN, set it to 100
 	if math.IsNaN(progress) {
 		progress = 100
 	}
 	creatorName := ""
 	creatorRole := -1
-	if task.GetCreator() != nil {
-		creatorName = task.GetCreator().Username
-		creatorRole = task.GetCreator().Role
+	if t.GetCreator() != nil {
+		creatorName = t.GetCreator().Username
+		creatorRole = t.GetCreator().Role
+	}
+	var groupID, groupName, groupRoot string
+	if g := t.GetGroup(); g != nil {
+		groupID = g.ID
+		groupName = g.Name
+		groupRoot = g.Root
 	}
 	return TaskInfo{
-		ID:          task.GetID(),
-		Name:        task.GetName(),
+		ID:          t.GetID(),
+		Name:        t.GetName(),
 		Creator:     creatorName,
 		CreatorRole: creatorRole,
-		State:       task.GetState(),
-		Status:      task.GetStatus(),
+		State:       t.GetState(),
+		Status:      t.GetStatus(),
 		Progress:    progress,
-		StartTime:   task.GetStartTime(),
-		EndTime:     task.GetEndTime(),
-		TotalBytes:  task.GetTotalBytes(),
+		GroupID:     groupID,
+		GroupName:   groupName,
+		GroupRoot:   groupRoot,
+		CreatedAt:   t.GetCreatedAt(),
+		StartTime:   t.GetStartTime(),
+		EndTime:     t.GetEndTime(),
+		TotalBytes:  t.GetTotalBytes(),
 		Error:       errMsg,
-		MediaScan:   media.ScanJobForTask(task.GetID()),
+		MediaScan:   media.ScanJobForTask(t.GetID()),
 	}
 }
 
@@ -82,6 +97,14 @@ func getUserInfo(c *gin.Context) (bool, uint, bool) {
 	}
 }
 
+func isTaskOwner[T task.TaskExtensionInfo](t T, isAdmin bool, uid uint) bool {
+	if isAdmin {
+		return true
+	}
+	creator := t.GetCreator()
+	return creator != nil && creator.ID == uid
+}
+
 func getTargetedHandler[T task.TaskExtensionInfo](manager task.Manager[T], callback func(c *gin.Context, task T)) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		isAdmin, uid, ok := getUserInfo(c)
@@ -95,7 +118,7 @@ func getTargetedHandler[T task.TaskExtensionInfo](manager task.Manager[T], callb
 			common.ErrorStrResp(c, "task not found", 404)
 			return
 		}
-		if !isAdmin && uid != t.GetCreator().ID {
+		if !isTaskOwner(t, isAdmin, uid) {
 			// to avoid an attacker using error messages to guess valid TID, return a 404 rather than a 403
 			common.ErrorStrResp(c, "task not found", 404)
 			return
@@ -119,7 +142,7 @@ func getBatchHandler[T task.TaskExtensionInfo](manager task.Manager[T], callback
 		retErrs := make(map[string]string)
 		for _, tid := range tids {
 			t, ok := manager.GetByID(tid)
-			if !ok || (!isAdmin && uid != t.GetCreator().ID) {
+			if !ok || !isTaskOwner(t, isAdmin, uid) {
 				retErrs[tid] = "task not found"
 				continue
 			}
@@ -127,6 +150,43 @@ func getBatchHandler[T task.TaskExtensionInfo](manager task.Manager[T], callback
 		}
 		common.SuccessResp(c, retErrs)
 	}
+}
+
+var restartCancelWait = 2 * time.Second
+
+func restartSingleTask[T task.TaskExtensionInfo](ctx context.Context, manager task.Manager[T], t T) string {
+	state := t.GetState()
+	if state == tache.StateSucceeded {
+		return "task already succeeded"
+	}
+	if state != tache.StateCanceled && state != tache.StateFailed {
+		manager.Cancel(t.GetID())
+		deadline := time.NewTimer(restartCancelWait)
+		tick := time.NewTicker(20 * time.Millisecond)
+		defer deadline.Stop()
+		defer tick.Stop()
+		for {
+			s := t.GetState()
+			if s == tache.StateCanceled || s == tache.StateFailed {
+				break
+			}
+			if s == tache.StateSucceeded {
+				return "task already succeeded"
+			}
+			select {
+			case <-ctx.Done():
+				return "restart timed out waiting for cancel"
+			case <-deadline.C:
+				return "task is still canceling, retry shortly"
+			case <-tick.C:
+			}
+		}
+	}
+	if r, ok := any(t).(interface{ ResetCtxForRestart() }); ok {
+		r.ResetCtxForRestart()
+	}
+	manager.Retry(t.GetID())
+	return ""
 }
 
 func taskRoute[T task.TaskExtensionInfo](g *gin.RouterGroup, manager task.Manager[T]) {
@@ -137,10 +197,9 @@ func taskRoute[T task.TaskExtensionInfo](g *gin.RouterGroup, manager task.Manage
 			common.ErrorStrResp(c, "user invalid", 401)
 			return
 		}
-		common.SuccessResp(c, getTaskInfos(manager.GetByCondition(func(task T) bool {
-			// avoid directly passing the user object into the function to reduce closure size
-			return (isAdmin || uid == task.GetCreator().ID) &&
-				argsContains(task.GetState(), tache.StatePending, tache.StateRunning, tache.StateCanceling,
+		common.SuccessResp(c, getTaskInfos(manager.GetByCondition(func(t T) bool {
+			return isTaskOwner(t, isAdmin, uid) &&
+				argsContains(t.GetState(), tache.StatePending, tache.StateRunning, tache.StateCanceling,
 					tache.StateErrored, tache.StateFailing, tache.StateWaitingRetry, tache.StateBeforeRetry)
 		})))
 	})
@@ -151,9 +210,9 @@ func taskRoute[T task.TaskExtensionInfo](g *gin.RouterGroup, manager task.Manage
 			common.ErrorStrResp(c, "user invalid", 401)
 			return
 		}
-		common.SuccessResp(c, getTaskInfos(manager.GetByCondition(func(task T) bool {
-			return (isAdmin || uid == task.GetCreator().ID) &&
-				argsContains(task.GetState(), tache.StateCanceled, tache.StateFailed, tache.StateSucceeded)
+		common.SuccessResp(c, getTaskInfos(manager.GetByCondition(func(t T) bool {
+			return isTaskOwner(t, isAdmin, uid) &&
+				argsContains(t.GetState(), tache.StateCanceled, tache.StateFailed, tache.StateSucceeded)
 		})))
 	})
 	g.POST("/info", getTargetedHandler(manager, func(c *gin.Context, task T) {
@@ -180,6 +239,30 @@ func taskRoute[T task.TaskExtensionInfo](g *gin.RouterGroup, manager task.Manage
 	g.POST("/retry_some", getBatchHandler(manager, func(task T) {
 		manager.Retry(task.GetID())
 	}))
+	g.POST("/restart_some", func(c *gin.Context) {
+		isAdmin, uid, ok := getUserInfo(c)
+		if !ok {
+			common.ErrorStrResp(c, "user invalid", 401)
+			return
+		}
+		var tids []string
+		if err := c.ShouldBind(&tids); err != nil {
+			common.ErrorStrResp(c, "invalid request format", 400)
+			return
+		}
+		retErrs := make(map[string]string)
+		for _, tid := range tids {
+			t, ok := manager.GetByID(tid)
+			if !ok || !isTaskOwner(t, isAdmin, uid) {
+				retErrs[tid] = "task not found"
+				continue
+			}
+			if msg := restartSingleTask(c.Request.Context(), manager, t); msg != "" {
+				retErrs[tid] = msg
+			}
+		}
+		common.SuccessResp(c, retErrs)
+	})
 	g.POST("/clear_done", func(c *gin.Context) {
 		isAdmin, uid, ok := getUserInfo(c)
 		if !ok {
@@ -187,9 +270,9 @@ func taskRoute[T task.TaskExtensionInfo](g *gin.RouterGroup, manager task.Manage
 			common.ErrorStrResp(c, "user invalid", 401)
 			return
 		}
-		manager.RemoveByCondition(func(task T) bool {
-			return (isAdmin || uid == task.GetCreator().ID) &&
-				argsContains(task.GetState(), tache.StateCanceled, tache.StateFailed, tache.StateSucceeded)
+		manager.RemoveByCondition(func(t T) bool {
+			return isTaskOwner(t, isAdmin, uid) &&
+				argsContains(t.GetState(), tache.StateCanceled, tache.StateFailed, tache.StateSucceeded)
 		})
 		common.SuccessResp(c)
 	})
@@ -200,8 +283,8 @@ func taskRoute[T task.TaskExtensionInfo](g *gin.RouterGroup, manager task.Manage
 			common.ErrorStrResp(c, "user invalid", 401)
 			return
 		}
-		manager.RemoveByCondition(func(task T) bool {
-			return (isAdmin || uid == task.GetCreator().ID) && task.GetState() == tache.StateSucceeded
+		manager.RemoveByCondition(func(t T) bool {
+			return isTaskOwner(t, isAdmin, uid) && t.GetState() == tache.StateSucceeded
 		})
 		common.SuccessResp(c)
 	})
@@ -212,8 +295,8 @@ func taskRoute[T task.TaskExtensionInfo](g *gin.RouterGroup, manager task.Manage
 			common.ErrorStrResp(c, "user invalid", 401)
 			return
 		}
-		tasks := manager.GetByCondition(func(task T) bool {
-			return (isAdmin || uid == task.GetCreator().ID) && task.GetState() == tache.StateFailed
+		tasks := manager.GetByCondition(func(t T) bool {
+			return isTaskOwner(t, isAdmin, uid) && t.GetState() == tache.StateFailed
 		})
 		for _, t := range tasks {
 			manager.Retry(t.GetID())

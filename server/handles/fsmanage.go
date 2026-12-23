@@ -1,6 +1,7 @@
 package handles
 
 import (
+	"context"
 	"fmt"
 	stdpath "path"
 	"strings"
@@ -17,8 +18,34 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/OpenListTeam/OpenList/v4/server/common"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/pkg/errors"
 )
+
+func buildTransferGroup(srcDir string, paths []string) *task.TaskGroup {
+	var valid []string
+	for _, p := range paths {
+		if p != "" {
+			valid = append(valid, p)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	name := stdpath.Base(valid[0])
+	if len(valid) > 1 {
+		name = fmt.Sprintf("%s +%d", name, len(valid)-1)
+	}
+	root := strings.TrimSuffix(srcDir, "/")
+	if root == "" {
+		root = "/"
+	}
+	return &task.TaskGroup{
+		ID:   uuid.NewString(),
+		Name: name,
+		Root: root,
+	}
+}
 
 type MkdirOrLinkReq struct {
 	Path string `json:"path" form:"path"`
@@ -145,12 +172,19 @@ func FsMove(c *gin.Context) {
 
 	// Create all tasks immediately without any synchronous validation
 	// All validation will be done asynchronously in the background
+	moveCtx := task.WithGroup(c.Request.Context(), buildTransferGroup(srcDir, req.Names))
 	var addedTasks []task.TaskExtensionInfo
 	for i, p := range req.Names {
 		if p == "" {
 			continue
 		}
-		t, err := fs.Move(c.Request.Context(), p, dstDir, len(req.Names) > i+1)
+		var sourceIsFile bool
+		if req.FollowSeed {
+			if srcObj, getErr := fs.Get(c.Request.Context(), p, &fs.GetArgs{NoLog: true}); getErr == nil && srcObj != nil && !srcObj.IsDir() {
+				sourceIsFile = true
+			}
+		}
+		t, err := fs.Move(moveCtx, p, dstDir, len(req.Names) > i+1)
 		if t != nil {
 			addedTasks = append(addedTasks, t)
 		}
@@ -158,8 +192,8 @@ func FsMove(c *gin.Context) {
 			common.ErrorResp(c, err, 500)
 			return
 		}
-		if req.FollowSeed {
-			seedTasks, followErr := followSeedTransfer(c, "move", p, dstDir)
+		if req.FollowSeed && sourceIsFile {
+			seedTasks, followErr := followSeedTransfer(moveCtx, "move", p, dstDir)
 			if followErr != nil {
 				common.ErrorResp(c, followErr, 500)
 				return
@@ -261,16 +295,23 @@ func FsCopy(c *gin.Context) {
 
 	// Create all tasks immediately without any synchronous validation
 	// All validation will be done asynchronously in the background
+	copyCtx := task.WithGroup(c.Request.Context(), buildTransferGroup(srcDir, req.Names))
 	var addedTasks []task.TaskExtensionInfo
 	for i, p := range req.Names {
 		if p == "" {
 			continue
 		}
+		var sourceIsFile bool
+		if req.FollowSeed {
+			if srcObj, getErr := fs.Get(c.Request.Context(), p, &fs.GetArgs{NoLog: true}); getErr == nil && srcObj != nil && !srcObj.IsDir() {
+				sourceIsFile = true
+			}
+		}
 		var t task.TaskExtensionInfo
 		if req.Merge {
-			t, err = fs.Merge(c.Request.Context(), p, dstDir, len(req.Names) > i+1)
+			t, err = fs.Merge(copyCtx, p, dstDir, len(req.Names) > i+1)
 		} else {
-			t, err = fs.Copy(c.Request.Context(), p, dstDir, len(req.Names) > i+1)
+			t, err = fs.Copy(copyCtx, p, dstDir, len(req.Names) > i+1)
 		}
 		if t != nil {
 			addedTasks = append(addedTasks, t)
@@ -279,8 +320,8 @@ func FsCopy(c *gin.Context) {
 			common.ErrorResp(c, err, 500)
 			return
 		}
-		if req.FollowSeed {
-			seedTasks, followErr := followSeedTransfer(c, "copy", p, dstDir)
+		if req.FollowSeed && sourceIsFile {
+			seedTasks, followErr := followSeedTransfer(copyCtx, "copy", p, dstDir)
 			if followErr != nil {
 				common.ErrorResp(c, followErr, 500)
 				return
@@ -347,11 +388,17 @@ func FsRename(c *gin.Context) {
 			}
 		}
 	}
+	var sourceIsFile bool
+	if req.FollowSeed {
+		if srcObj, getErr := fs.Get(c.Request.Context(), reqPath, &fs.GetArgs{NoLog: true}); getErr == nil && srcObj != nil && !srcObj.IsDir() {
+			sourceIsFile = true
+		}
+	}
 	if err := fs.Rename(c.Request.Context(), reqPath, req.Name); err != nil {
 		common.ErrorResp(c, err, 500)
 		return
 	}
-	if req.FollowSeed {
+	if req.FollowSeed && sourceIsFile {
 		if err := followSeedRename(c, reqPath, req.Name); err != nil {
 			common.ErrorResp(c, err, 500)
 			return
@@ -443,23 +490,19 @@ func seedSidecarPaths(filePath string) []string {
 	return []string{filePath + ".oss", filePath + ".torrent", filePath + ".cas", filePath + ".cas.torrent"}
 }
 
-func followSeedTransfer(c *gin.Context, operation, srcPath, dstDir string) ([]task.TaskExtensionInfo, error) {
-	source, err := fs.Get(c.Request.Context(), srcPath, &fs.GetArgs{NoLog: true})
-	if err != nil || source == nil || source.IsDir() {
-		return nil, nil
-	}
+func followSeedTransfer(ctx context.Context, operation, srcPath, dstDir string) ([]task.TaskExtensionInfo, error) {
 	var tasks []task.TaskExtensionInfo
 	for _, sidecarPath := range seedSidecarPaths(srcPath) {
-		obj, err := fs.Get(c.Request.Context(), sidecarPath, &fs.GetArgs{NoLog: true})
+		obj, err := fs.Get(ctx, sidecarPath, &fs.GetArgs{NoLog: true})
 		if err != nil || obj == nil || obj.IsDir() {
 			continue
 		}
 		var current task.TaskExtensionInfo
 		switch operation {
 		case "copy":
-			current, err = fs.Copy(c.Request.Context(), sidecarPath, dstDir, true)
+			current, err = fs.Copy(ctx, sidecarPath, dstDir, true)
 		case "move":
-			current, err = fs.Move(c.Request.Context(), sidecarPath, dstDir, true)
+			current, err = fs.Move(ctx, sidecarPath, dstDir, true)
 		default:
 			return nil, fmt.Errorf("unsupported seed sidecar operation %q", operation)
 		}
@@ -474,10 +517,6 @@ func followSeedTransfer(c *gin.Context, operation, srcPath, dstDir string) ([]ta
 }
 
 func followSeedRename(c *gin.Context, srcPath, newName string) error {
-	source, err := fs.Get(c.Request.Context(), srcPath, &fs.GetArgs{NoLog: true})
-	if err != nil || source == nil || source.IsDir() {
-		return nil
-	}
 	for _, sidecarPath := range seedSidecarPaths(srcPath) {
 		obj, err := fs.Get(c.Request.Context(), sidecarPath, &fs.GetArgs{NoLog: true})
 		if err != nil || obj == nil || obj.IsDir() {

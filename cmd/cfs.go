@@ -106,10 +106,15 @@ needs a build with the cmount tag and cgo.`,
 // cfsMountFlags are the options of `cfs mount` besides those it shares with
 // the servers.
 var cfsMountFlags struct {
-	cacheMaxSize  string
-	cacheMaxDirty string
-	allowOther    bool
-	extraOptions  []string
+	cacheMaxSize       string
+	cacheMaxDirty      string
+	dirCacheTime       string
+	attrTimeout        string
+	vfsReadAhead       string
+	vfsWriteBack       string
+	vfsFastFingerprint bool
+	allowOther         bool
+	extraOptions       []string
 }
 
 // cfsMountParams are the parameters of rc mount/mount. rclone reads VFS and
@@ -119,11 +124,22 @@ var cfsMountFlags struct {
 func cfsMountParams(mountPoint string) rc.Params {
 	p := rc.Params{
 		"fs": cfsFsName, "mountPoint": mountPoint,
-		"vfs_cache_mode":      cfsFlags.cacheMode,
-		"vfs_cache_max_size":  cfsMountFlags.cacheMaxSize,
-		"vfs_cache_max_dirty": cfsMountFlags.cacheMaxDirty,
-		"allow_other":         cfsMountFlags.allowOther,
-		"mountOpt":            rc.Params{"VolumeName": "cfs"},
+		"vfs_cache_mode":       cfsFlags.cacheMode,
+		"vfs_cache_max_size":   cfsMountFlags.cacheMaxSize,
+		"vfs_cache_max_dirty":  cfsMountFlags.cacheMaxDirty,
+		"vfs_fast_fingerprint": cfsMountFlags.vfsFastFingerprint,
+		"allow_other":          cfsMountFlags.allowOther,
+		"mountOpt":             rc.Params{"VolumeName": "cfs"},
+	}
+	for k, v := range map[string]string{
+		"dir_cache_time": cfsMountFlags.dirCacheTime,
+		"attr_timeout":   cfsMountFlags.attrTimeout,
+		"vfs_read_ahead": cfsMountFlags.vfsReadAhead,
+		"vfs_write_back": cfsMountFlags.vfsWriteBack,
+	} {
+		if v != "" {
+			p[k] = v
+		}
 	}
 	cfsOwnership(p)
 	if len(cfsMountFlags.extraOptions) > 0 {
@@ -220,6 +236,11 @@ func init() {
 	mf := cfsMountCmd.Flags()
 	mf.StringVar(&cfsMountFlags.cacheMaxSize, "vfs-cache-max-size", "10G", "upper bound of the VFS cache on local disk")
 	mf.StringVar(&cfsMountFlags.cacheMaxDirty, "vfs-cache-max-dirty", "0", "upper bound of the files not uploaded yet: a write that would go over it waits until the uploads have made room (0: off)")
+	mf.StringVar(&cfsMountFlags.dirCacheTime, "dir-cache-time", "30m", "time to cache directory entries in rclone's VFS (reduces redundant Stat/List calls from Explorer/SMB)")
+	mf.StringVar(&cfsMountFlags.attrTimeout, "attr-timeout", "10s", "time the kernel caches file/dir attributes before re-validating with the VFS")
+	mf.StringVar(&cfsMountFlags.vfsReadAhead, "vfs-read-ahead", "128M", "extra data to read ahead during sequential reads in full VFS cache mode")
+	mf.StringVar(&cfsMountFlags.vfsWriteBack, "vfs-write-back", "5s", "time to wait after last close before uploading a dirty file from the VFS cache")
+	mf.BoolVar(&cfsMountFlags.vfsFastFingerprint, "vfs-fast-fingerprint", true, "use fast size+modtime fingerprinting in rclone's VFS instead of reading full files")
 	mf.BoolVar(&cfsMountFlags.allowOther, "allow-other", false, "let other users access the mount (FUSE allow_other; needs user_allow_other in /etc/fuse.conf unless root), e.g. for a Samba share of it")
 	mf.StringArrayVarP(&cfsMountFlags.extraOptions, "option", "o", nil, "extra FUSE or WinFsp mount option, repeatable; e.g. on Windows -o FileSecurity=D:P(A;;FA;;;WD) lets other users (an SMB share of the drive) write")
 	cfsOwnershipFlags(cfsMountCmd)

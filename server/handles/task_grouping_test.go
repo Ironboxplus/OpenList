@@ -1,0 +1,193 @@
+package handles
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/task"
+	"github.com/OpenListTeam/tache"
+	"github.com/gin-gonic/gin"
+)
+
+type stubHandleTask struct {
+	task.TaskExtension
+	name  string
+	runFn func(*stubHandleTask) error
+}
+
+func (s *stubHandleTask) GetName() string   { return s.name }
+func (s *stubHandleTask) GetStatus() string { return "running" }
+func (s *stubHandleTask) Run() error {
+	if s.runFn != nil {
+		return s.runFn(s)
+	}
+	return nil
+}
+
+func TestTaskRouteNilCreatorDoesNotPanicAndExposesGroupAndRestartSome(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevConf := conf.Conf
+	conf.Conf = conf.DefaultConfig(t.TempDir())
+	conf.Conf.Tasks.AllowRetryCanceled = false
+	t.Cleanup(func() { conf.Conf = prevConf })
+
+	mgr := tache.NewManager[*stubHandleTask](tache.WithWorks(2))
+
+	// Task with Creator == nil must never panic for non-admin requests.
+	nilCreatorTask := &stubHandleTask{name: "orphan-task"}
+	nilCreatorTask.SetState(tache.StateFailed)
+	mgr.Add(nilCreatorTask)
+
+	// User-owned task with TaskGroup + CreatedAt.
+	owner := &model.User{ID: 42, Username: "alice", Role: model.GENERAL}
+	created := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	startedAttempt1 := make(chan struct{})
+	var attempts atomic.Int32
+	userTask := &stubHandleTask{
+		TaskExtension: task.TaskExtension{
+			Creator:   owner,
+			Group:     &task.TaskGroup{ID: "grp-1", Name: "Album", Root: "/src/Album"},
+			CreatedAt: &created,
+		},
+		name: "copy [/src](Album/a.jpg) to [/dst](/)",
+		runFn: func(s *stubHandleTask) error {
+			n := attempts.Add(1)
+			if n == 1 {
+				close(startedAttempt1)
+				<-s.Ctx().Done()
+				return s.Ctx().Err()
+			}
+			return nil
+		},
+	}
+	mgr.Add(userTask)
+
+	select {
+	case <-startedAttempt1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("userTask attempt 1 did not start")
+	}
+
+	r := gin.New()
+	r.Use(func(c *gin.Context) {
+		ctx := context.WithValue(c.Request.Context(), conf.UserKey, owner)
+		c.Request = c.Request.WithContext(ctx)
+		c.Next()
+	})
+	taskRoute(r.Group("/task"), mgr)
+
+	// 1) Non-admin endpoints must not panic on nilCreatorTask and must expose group/created_at on userTask.
+	for _, ep := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/task/undone", ""},
+		{http.MethodGet, "/task/done", ""},
+		{http.MethodPost, "/task/info?tid=" + nilCreatorTask.GetID(), ""},
+		{http.MethodPost, "/task/cancel?tid=" + nilCreatorTask.GetID(), ""},
+		{http.MethodPost, "/task/delete?tid=" + nilCreatorTask.GetID(), ""},
+		{http.MethodPost, "/task/retry?tid=" + nilCreatorTask.GetID(), ""},
+		{http.MethodPost, "/task/cancel_some", `["` + nilCreatorTask.GetID() + `"]`},
+		{http.MethodPost, "/task/delete_some", `["` + nilCreatorTask.GetID() + `"]`},
+		{http.MethodPost, "/task/retry_some", `["` + nilCreatorTask.GetID() + `"]`},
+		{http.MethodPost, "/task/clear_done", ""},
+		{http.MethodPost, "/task/clear_succeeded", ""},
+		{http.MethodPost, "/task/retry_failed", ""},
+	} {
+		req := httptest.NewRequest(ep.method, ep.path, bytes.NewBufferString(ep.body))
+		if ep.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s %s HTTP status = %d, body = %s", ep.method, ep.path, w.Code, w.Body.String())
+		}
+	}
+
+	// Verify /task/info returns group_id, group_name, group_root, created_at for userTask.
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/task/info?tid="+userTask.GetID(), nil))
+	var infoResp struct {
+		Code int      `json:"code"`
+		Data TaskInfo `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &infoResp); err != nil {
+		t.Fatalf("decode info resp: %v (%s)", err, w.Body.String())
+	}
+	if infoResp.Data.GroupID != "grp-1" || infoResp.Data.GroupName != "Album" || infoResp.Data.GroupRoot != "/src/Album" || infoResp.Data.CreatedAt == nil {
+		t.Fatalf("TaskInfo missing grouping/created_at fields: %+v", infoResp.Data)
+	}
+
+	// 2) POST /task/restart_some atomically cancels the stuck running task, resets its ctx
+	// even with AllowRetryCanceled=false, and retries it to StateSucceeded.
+	body, _ := json.Marshal([]string{userTask.GetID(), nilCreatorTask.GetID()})
+	req := httptest.NewRequest(http.MethodPost, "/task/restart_some", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	var restartResp struct {
+		Code int               `json:"code"`
+		Data map[string]string `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &restartResp); err != nil {
+		t.Fatalf("decode restart_some resp: %v (%s)", err, w.Body.String())
+	}
+	if restartResp.Code != 200 {
+		t.Fatalf("restart_some code = %d, want 200 (%s)", restartResp.Code, w.Body.String())
+	}
+	if restartResp.Data[userTask.GetID()] != "" {
+		t.Fatalf("restart_some failed for owned task: %v", restartResp.Data)
+	}
+	if restartResp.Data[nilCreatorTask.GetID()] != "task not found" {
+		t.Fatalf("expected non-owned nil-creator task to be rejected, got %v", restartResp.Data)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if userTask.GetState() == tache.StateSucceeded {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if userTask.GetState() != tache.StateSucceeded || attempts.Load() < 2 {
+		t.Fatalf("after restart_some: state=%v attempts=%d, want StateSucceeded & attempts>=2", userTask.GetState(), attempts.Load())
+	}
+}
+
+func TestParseUploadBatchGroupSanitizesHeaders(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	req := httptest.NewRequest(http.MethodPut, "/api/fs/put", nil)
+	req.Header.Set("File-Batch-Id", url.PathEscape("batch-123\r\n"))
+	req.Header.Set("File-Batch-Name", url.PathEscape("我的合集\x00测试"))
+	req.Header.Set("File-Batch-Root", url.PathEscape("/local/dir"))
+	c.Request = req
+
+	g := parseUploadBatchGroup(c)
+	if g == nil {
+		t.Fatal("expected parsed TaskGroup")
+	}
+	if g.ID != "batch-123" || g.Name != "我的合集测试" || g.Root != "/local/dir" {
+		t.Fatalf("parsed group = %+v", g)
+	}
+
+	// Missing File-Batch-Id yields nil.
+	c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c2.Request = httptest.NewRequest(http.MethodPut, "/api/fs/put", nil)
+	c2.Request.Header.Set("File-Batch-Name", "ignored-without-id")
+	if parseUploadBatchGroup(c2) != nil {
+		t.Fatal("expected nil TaskGroup without File-Batch-Id")
+	}
+}

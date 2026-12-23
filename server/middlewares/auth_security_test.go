@@ -18,6 +18,9 @@ import (
 
 func setupMiddlewareTestDB(t *testing.T) {
 	t.Helper()
+	prevConf := conf.Conf
+	conf.Conf = conf.DefaultConfig(t.TempDir())
+	t.Cleanup(func() { conf.Conf = prevConf })
 	g, err := gorm.Open(sqlite.Open(fmt.Sprintf("file:mw-sec-%d?mode=memory&cache=shared", time.Now().UnixNano())), &gorm.Config{})
 	if err != nil {
 		t.Fatal(err)

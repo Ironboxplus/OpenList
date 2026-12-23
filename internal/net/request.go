@@ -171,7 +171,28 @@ func (d *downloader) download() (io.ReadCloser, error) {
 	log.Debugf("cfgConcurrency:%d", d.cfg.Concurrency)
 
 	if maxPart == 1 {
-		resp, err := d.cfg.HttpClient(d.ctx, d.params)
+		var (
+			resp *http.Response
+			err  error
+		)
+		for retry := 0; retry <= d.cfg.PartBodyMaxRetries; retry++ {
+			resp, err = d.cfg.HttpClient(d.ctx, d.params)
+			if err == nil {
+				break
+			}
+			if _, isStatus := errs.UnwrapOrSelf(err).(HttpStatusCodeError); isStatus {
+				break
+			}
+			if d.ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				break
+			}
+			if retry == d.cfg.PartBodyMaxRetries {
+				break
+			}
+			if !d.delay(time.Millisecond * time.Duration(rand.Uint32N(300)+200)) {
+				break
+			}
+		}
 		if err != nil {
 			d.cfg.ConcurrencyLimit.Release()
 			return nil, err

@@ -17,9 +17,19 @@ import (
 )
 
 func TestRequestHttpRedactsQueryAndBoundsErrorBody(t *testing.T) {
+	prevConf := conf.Conf
 	if conf.Conf == nil {
 		conf.Conf = &conf.Config{}
 	}
+	// Use a direct client without http.ProxyFromEnvironment so we don't trigger
+	// stdlib's global envProxyOnce before proxy-env tests in this package run.
+	prevClient := httpClient
+	once.Do(func() {})
+	httpClient = &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(func() {
+		httpClient = prevClient
+		conf.Conf = prevConf
+	})
 	bigBody := strings.Repeat("E", 32*1024)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
@@ -88,6 +98,7 @@ func TestDownloaderRetriesTransientNetworkError(t *testing.T) {
 	})
 	rc, err := down.Download(context.Background(), &HttpRequestParams{
 		URL:   "https://example.invalid/file.bin",
+		Size:  int64(len(data)),
 		Range: http_range.Range{Start: 0, Length: int64(len(data))},
 	})
 	if err != nil {

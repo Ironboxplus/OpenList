@@ -121,51 +121,51 @@ func AddURL(ctx context.Context, args *AddURLArgs) (task.TaskExtensionInfo, erro
 		if _, ok := storage.(*_115.Pan115); ok {
 			tempDir = args.DstDirPath
 		} else {
-			tempDir = filepath.Join(setting.GetStr(conf.Pan115TempDir), uid)
+			tempDir = stdpath.Join(setting.GetStr(conf.Pan115TempDir), uid)
 		}
 	case "115 Open":
 		if _, ok := storage.(*_115_open.Open115); ok {
 			tempDir = args.DstDirPath
 		} else {
-			tempDir = filepath.Join(setting.GetStr(conf.Pan115OpenTempDir), uid)
+			tempDir = stdpath.Join(setting.GetStr(conf.Pan115OpenTempDir), uid)
 		}
 	case "123 Open":
 		if _, ok := storage.(*_123_open.Open123); ok && dstDirActualPath != "/" {
 			// directly offline downloading to the root path is not allowed via 123 open platform
 			tempDir = args.DstDirPath
 		} else {
-			tempDir = filepath.Join(setting.GetStr(conf.Pan123OpenTempDir), uid)
+			tempDir = stdpath.Join(setting.GetStr(conf.Pan123OpenTempDir), uid)
 		}
 	case "123Pan":
 		if _, ok := storage.(*_123.Pan123); ok {
 			tempDir = args.DstDirPath
 		} else {
-			tempDir = filepath.Join(setting.GetStr(conf.Pan123TempDir), uid)
+			tempDir = stdpath.Join(setting.GetStr(conf.Pan123TempDir), uid)
 		}
 	case "PikPak":
 		if _, ok := storage.(*pikpak.PikPak); ok {
 			tempDir = args.DstDirPath
 		} else {
-			tempDir = filepath.Join(setting.GetStr(conf.PikPakTempDir), uid)
+			tempDir = stdpath.Join(setting.GetStr(conf.PikPakTempDir), uid)
 		}
 	case "Thunder":
 		if _, ok := storage.(*thunder.Thunder); ok {
 			tempDir = args.DstDirPath
 		} else {
-			tempDir = filepath.Join(setting.GetStr(conf.ThunderTempDir), uid)
+			tempDir = stdpath.Join(setting.GetStr(conf.ThunderTempDir), uid)
 		}
 	case "ThunderBrowser":
 		switch storage.(type) {
 		case *thunder_browser.ThunderBrowser, *thunder_browser.ThunderBrowserExpert:
 			tempDir = args.DstDirPath
 		default:
-			tempDir = filepath.Join(setting.GetStr(conf.ThunderBrowserTempDir), uid)
+			tempDir = stdpath.Join(setting.GetStr(conf.ThunderBrowserTempDir), uid)
 		}
 	case "ThunderX":
 		if _, ok := storage.(*thunderx.ThunderX); ok {
 			tempDir = args.DstDirPath
 		} else {
-			tempDir = filepath.Join(setting.GetStr(conf.ThunderXTempDir), uid)
+			tempDir = stdpath.Join(setting.GetStr(conf.ThunderXTempDir), uid)
 		}
 	case "GuangYaPan":
 		if _, ok := storage.(*guangyapan.GuangYaPan); ok {
@@ -175,14 +175,22 @@ func AddURL(ctx context.Context, args *AddURLArgs) (task.TaskExtensionInfo, erro
 			if tempBase == "" {
 				return nil, errors.New("GuangYaPan temp dir is not set")
 			}
-			tempDir = filepath.Join(tempBase, uid)
+			tempDir = stdpath.Join(tempBase, uid)
 		}
 	}
 
 	taskCreator, _ := ctx.Value(conf.UserKey).(*model.User) // taskCreator is nil when convert failed
+	group := task.GroupFromContext(ctx)
+	if group == nil {
+		group = &task.TaskGroup{
+			ID:   uuid.NewString(),
+			Name: offlineGroupName(args.URL),
+		}
+	}
 	t := &DownloadTask{
 		TaskExtension: task.TaskExtension{
 			Creator: taskCreator,
+			Group:   group,
 			ApiUrl:  conf.GetApiUrl(ctx),
 		},
 		Url:          args.URL,
@@ -192,8 +200,43 @@ func AddURL(ctx context.Context, args *AddURLArgs) (task.TaskExtensionInfo, erro
 		Toolname:     args.Tool,
 		tool:         tool,
 	}
+	t.EnsureCreatedAt()
 	DownloadTaskManager.Add(t)
 	return t, nil
+}
+
+func offlineGroupName(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "offline-download"
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "ed2k://") {
+		// ed2k://|file|<name>|<size>|<hash>|/
+		parts := strings.Split(trimmed, "|")
+		if len(parts) >= 3 && strings.EqualFold(parts[1], "file") && parts[2] != "" {
+			if name, err := url.QueryUnescape(parts[2]); err == nil && strings.TrimSpace(name) != "" {
+				return strings.TrimSpace(name)
+			}
+			return parts[2]
+		}
+	}
+	if u, err := url.Parse(trimmed); err == nil {
+		if strings.EqualFold(u.Scheme, "magnet") {
+			if dn := strings.TrimSpace(u.Query().Get("dn")); dn != "" {
+				return dn
+			}
+		}
+		if base := strings.TrimSpace(stdpath.Base(u.Path)); base != "" && base != "/" && base != "." {
+			if unesc, err := url.PathUnescape(base); err == nil && strings.TrimSpace(unesc) != "" {
+				return strings.TrimSpace(unesc)
+			}
+			return base
+		}
+		if u.Host != "" {
+			return u.Host
+		}
+	}
+	return trimmed
 }
 
 func tryPutUrl(ctx context.Context, path, urlStr string) error {

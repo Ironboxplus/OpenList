@@ -20,6 +20,7 @@ type TaskGroupCoordinator struct {
 type groupState struct {
 	pending    int
 	hasSuccess bool
+	hasFailure bool
 }
 
 func NewTaskGroupCoordinator(name string, f OnCompletionFunc) *TaskGroupCoordinator {
@@ -63,6 +64,8 @@ func (tgc *TaskGroupCoordinator) Done(ctx context.Context, groupID string, succe
 	}
 	if success {
 		state.hasSuccess = true
+	} else {
+		state.hasFailure = true
 	}
 	logrus.Debugf("Done:%s ,state=%+v", groupID, state)
 	if state.pending == 1 {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	stdpath "path"
+	"sync/atomic"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
@@ -44,8 +45,21 @@ const (
 
 type FileTransferTask struct {
 	TaskData
-	TaskType taskType
-	groupID  string
+	TaskType  taskType
+	groupID   string
+	coordDone atomic.Bool
+}
+
+func (t *FileTransferTask) finishCoord(ctx context.Context, success bool) {
+	if t.groupID == "" || !t.coordDone.CompareAndSwap(false, true) {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	} else {
+		ctx = context.WithoutCancel(ctx)
+	}
+	task_group.TransferCoordinator.Done(ctx, t.groupID, success)
 }
 
 func (t *FileTransferTask) GetName() string {
@@ -81,11 +95,16 @@ func (t *FileTransferTask) Run() error {
 }
 
 func (t *FileTransferTask) OnSucceeded() {
-	task_group.TransferCoordinator.Done(context.WithoutCancel(t.Ctx()), t.groupID, true)
+	t.finishCoord(t.Ctx(), true)
 }
 
 func (t *FileTransferTask) OnFailed() {
-	task_group.TransferCoordinator.Done(context.WithoutCancel(t.Ctx()), t.groupID, false)
+	t.finishCoord(t.Ctx(), false)
+}
+
+func (t *FileTransferTask) Cancel() {
+	t.TaskData.Cancel()
+	t.finishCoord(t.Ctx(), false)
 }
 
 func (t *FileTransferTask) SetRetry(retry int, maxRetry int) {
@@ -93,12 +112,13 @@ func (t *FileTransferTask) SetRetry(retry int, maxRetry int) {
 	if retry == 0 &&
 		(len(t.groupID) == 0 || // 重启恢复
 			(t.GetErr() == nil && t.GetState() != tache.StatePending)) { // 手动重试
-		t.groupID = stdpath.Join(t.DstStorageMp, t.DstActualPath)
-		var payload any
+		t.groupID = uuid.NewString()
+		t.coordDone.Store(false)
+		dstDir := stdpath.Join(t.DstStorageMp, t.DstActualPath)
+		task_group.TransferCoordinator.AddTask(t.groupID, task_group.DstDir(dstDir))
 		if t.TaskType == move {
-			payload = task_group.SrcPathToRemove(stdpath.Join(t.SrcStorageMp, t.SrcActualPath))
+			task_group.TransferCoordinator.AppendPayload(t.groupID, task_group.SrcPathToRemove(stdpath.Join(t.SrcStorageMp, t.SrcActualPath)))
 		}
-		task_group.TransferCoordinator.AddTask(t.groupID, payload)
 	}
 }
 
@@ -212,8 +232,19 @@ func transfer(ctx context.Context, taskType taskType, srcObjPath, dstDirPath, ds
 
 	// Use the transfer path when native copy cannot preserve the destination
 	// name or the source and destination storages differ.
+	group := task.GroupFromContext(ctx)
+	if group == nil {
+		group = &task.TaskGroup{
+			ID:   uuid.NewString(),
+			Name: stdpath.Base(srcObjPath),
+			Root: stdpath.Dir(srcObjPath),
+		}
+	}
 	t := &FileTransferTask{
 		TaskData: TaskData{
+			TaskExtension: task.TaskExtension{
+				Group: group,
+			},
 			SrcStorage:    srcStorage,
 			DstStorage:    dstStorage,
 			SrcActualPath: srcObjActualPath,
@@ -224,9 +255,10 @@ func transfer(ctx context.Context, taskType taskType, srcObjPath, dstDirPath, ds
 		},
 		TaskType: taskType,
 	}
+	t.EnsureCreatedAt()
 
-	t.groupID = stdpath.Join(t.DstStorageMp, t.DstActualPath)
-	task_group.TransferCoordinator.AddTask(t.groupID, nil)
+	t.groupID = uuid.NewString()
+	task_group.TransferCoordinator.AddTask(t.groupID, task_group.DstDir(stdpath.Join(t.DstStorageMp, t.DstActualPath)))
 	if ctx.Value(conf.NoTaskKey) != nil {
 		var callback func(nextTask *FileTransferTask) error
 		hasSuccess := false
@@ -303,11 +335,12 @@ func (t *FileTransferTask) RunWithNextTaskCallback(f func(nextTask *FileTransfer
 				continue
 			}
 
-			err = f(&FileTransferTask{
+			child := &FileTransferTask{
 				TaskType: t.TaskType,
 				TaskData: TaskData{
 					TaskExtension: task.TaskExtension{
 						Creator: t.Creator,
+						Group:   task.CloneGroup(t.Group),
 						ApiUrl:  t.ApiUrl,
 					},
 					SrcStorage:    t.SrcStorage,
@@ -318,7 +351,9 @@ func (t *FileTransferTask) RunWithNextTaskCallback(f func(nextTask *FileTransfer
 					DstStorageMp:  t.DstStorageMp,
 				},
 				groupID: t.groupID,
-			})
+			}
+			child.EnsureCreatedAt()
+			err = f(child)
 			if err != nil {
 				return err
 			}

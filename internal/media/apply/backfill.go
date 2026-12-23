@@ -110,10 +110,11 @@ func (o *Orchestrator) backfillOne(ctx context.Context, p string, ex Existing, i
 		if ierr != nil {
 			failure = ierr
 		}
-		byKey := make(map[[2]int]scraper.EpisodeInfo, len(info))
-		for _, e := range info {
-			byKey[[2]int{e.Season, e.Episode}] = e
+		localKeys := make([][2]int, 0, len(eps))
+		for _, e := range eps {
+			localKeys = append(localKeys, [2]int{e.Season, e.Episode})
 		}
+		byKey := buildEpisodeLookup(localKeys, info)
 		got := map[[2]int]string{}
 		failed, changed := 0, false
 		for i := range eps {

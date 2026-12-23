@@ -11,15 +11,23 @@ func TestCfsMountParamsCarryTheFlags(t *testing.T) {
 	cfsFlags.cacheMode = "full"
 	cfsFlags.uid, cfsFlags.gid, cfsFlags.umask = "1000", "1001", "002"
 	cfsMountFlags.cacheMaxSize, cfsMountFlags.cacheMaxDirty = "20G", "50G"
+	cfsMountFlags.dirCacheTime, cfsMountFlags.attrTimeout = "30m", "10s"
+	cfsMountFlags.vfsReadAhead, cfsMountFlags.vfsWriteBack = "128M", "5s"
+	cfsMountFlags.vfsFastFingerprint = true
 	cfsMountFlags.allowOther = true
 
 	p := cfsMountParams("/srv/mnt")
 	want := map[string]any{
 		"fs": cfsFsName, "mountPoint": "/srv/mnt",
-		"vfs_cache_mode":      "full",
-		"vfs_cache_max_size":  "20G",
-		"vfs_cache_max_dirty": "50G",
-		"uid":                 "1000", "gid": "1001", "umask": "002",
+		"vfs_cache_mode":       "full",
+		"vfs_cache_max_size":   "20G",
+		"vfs_cache_max_dirty":  "50G",
+		"dir_cache_time":       "30m",
+		"attr_timeout":         "10s",
+		"vfs_read_ahead":       "128M",
+		"vfs_write_back":       "5s",
+		"vfs_fast_fingerprint": true,
+		"uid":                  "1000", "gid": "1001", "umask": "002",
 		"allow_other": true,
 	}
 	for k, v := range want {

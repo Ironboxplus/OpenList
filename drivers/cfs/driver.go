@@ -24,6 +24,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
+	"github.com/OpenListTeam/OpenList/v4/internal/lane"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/rclonefs"
@@ -97,6 +98,8 @@ func (d *Cfs) Init(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("cfs options: %w", err)
 	}
+	opt.IsBackground = lane.IsBackground
+	opt.BackgroundCtx = lane.WithBackground
 	remote := d.RemotePath
 	if err := waitBacking(ctx, remote); err != nil {
 		return err

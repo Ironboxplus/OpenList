@@ -6,6 +6,7 @@ import (
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/tache"
+	"github.com/google/uuid"
 )
 
 func TestMigratedCopyTaskRecoversNativeFields(t *testing.T) {
@@ -59,7 +60,7 @@ func TestMigratedCopyTaskRecoversNativeFields(t *testing.T) {
 	if maxRetry != 2 {
 		t.Fatalf("retry initialization failed, got %d", maxRetry)
 	}
-	if task.groupID != "/target/backup" {
-		t.Fatalf("task group was not rebuilt: %q", task.groupID)
+	if _, err := uuid.Parse(task.groupID); err != nil {
+		t.Fatalf("task coordinator groupID was not rebuilt as UUID: %q (%v)", task.groupID, err)
 	}
 }

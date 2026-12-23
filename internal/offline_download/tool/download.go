@@ -184,8 +184,9 @@ func (t *DownloadTask) Transfer() error {
 	if toolName == "115 Cloud" || toolName == "115 Open" || toolName == "123 Open" || toolName == "123Pan" || toolName == "PikPak" || toolName == "Thunder" || toolName == "ThunderX" || toolName == "ThunderBrowser" || toolName == "GuangYaPan" {
 		// 如果不是直接下载到目标路径，则进行转存
 		if t.TempDir != t.DstDirPath {
-			return t.transferThen(func() error {
-				return transferObj(t.Ctx(), t.TempDir, t.DstDirPath, t.DeletePolicy)
+			return t.transferThen(func(coordGroup string) error {
+				ctx := withCoordGroup(task.WithGroup(t.Ctx(), t.Group), coordGroup)
+				return transferObj(ctx, t.TempDir, t.DstDirPath, t.DeletePolicy)
 			})
 		}
 		// downloaded into the target itself: nothing to move, the files are there
@@ -197,7 +198,7 @@ func (t *DownloadTask) Transfer() error {
 
 // queueTransfers queues the transfers of the files the tool downloaded to the
 // local TempDir (or, for a streamed upload, of the URL) into DstDirPath.
-func (t *DownloadTask) queueTransfers() error {
+func (t *DownloadTask) queueTransfers(coordGroup string) error {
 	if t.DeletePolicy == UploadDownloadStream {
 		dstStorage, dstDirActualPath, err := op.GetStorageAndActualPath(t.DstDirPath)
 		if err != nil {
@@ -208,6 +209,7 @@ func (t *DownloadTask) queueTransfers() error {
 			TaskData: fs.TaskData{
 				TaskExtension: task.TaskExtension{
 					Creator: taskCreator,
+					Group:   task.CloneGroup(t.Group),
 					ApiUrl:  t.ApiUrl,
 				},
 				SrcActualPath: t.TempDir,
@@ -218,13 +220,20 @@ func (t *DownloadTask) queueTransfers() error {
 			DeletePolicy: t.DeletePolicy,
 			Url:          t.Url,
 		}
+		tsk.EnsureCreatedAt()
 		tsk.SetTotalBytes(t.GetTotalBytes())
-		tsk.groupID = path.Join(tsk.DstStorageMp, tsk.DstActualPath)
-		task_group.TransferCoordinator.AddTask(tsk.groupID, nil)
+		if coordGroup != "" {
+			tsk.groupID = coordGroup
+			task_group.TransferCoordinator.AddTask(tsk.groupID, nil)
+		} else {
+			tsk.groupID = path.Join(tsk.DstStorageMp, tsk.DstActualPath)
+			task_group.TransferCoordinator.AddTask(tsk.groupID, nil)
+		}
 		TransferTaskManager.Add(tsk)
 		return nil
 	}
-	return transferStd(t.Ctx(), t.TempDir, t.DstDirPath, t.DeletePolicy)
+	ctx := withCoordGroup(task.WithGroup(t.Ctx(), t.Group), coordGroup)
+	return transferStd(ctx, t.TempDir, t.DstDirPath, t.DeletePolicy)
 }
 
 func (t *DownloadTask) GetName() string {

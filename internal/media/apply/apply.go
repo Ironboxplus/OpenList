@@ -197,10 +197,6 @@ const maxStillFailures = 3
 // info by season and number.
 func (o *Orchestrator) mapEpisodes(ctx context.Context, itemPath string, tg *scraper.ScrapeTarget, warns *[]string) ([]model.MediaEpisodeIn, error) {
 	info, ierr := o.Providers.Episodes(ctx, tg)
-	byKey := map[[2]int]scraper.EpisodeInfo{}
-	for _, e := range info {
-		byKey[[2]int{e.Season, e.Episode}] = e
-	}
 
 	files, err := identify.EpisodeFiles(func(rel string) ([]identify.Entry, error) {
 		return o.Lister.List(ctx, path.Join(itemPath, rel))
@@ -208,6 +204,11 @@ func (o *Orchestrator) mapEpisodes(ctx context.Context, itemPath string, tg *scr
 	if err != nil {
 		return nil, fmt.Errorf("list %s: %w", itemPath, err)
 	}
+	localKeys := make([][2]int, 0, len(files))
+	for _, f := range files {
+		localKeys = append(localKeys, [2]int{f.Season, f.Episode})
+	}
+	byKey := buildEpisodeLookup(localKeys, info)
 	out := make([]model.MediaEpisodeIn, 0, len(files))
 	stills := map[[2]int]string{} // one image per season and number; versions share it
 	stillFailed := 0
