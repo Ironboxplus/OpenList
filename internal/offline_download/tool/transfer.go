@@ -37,7 +37,8 @@ type TransferTask struct {
 }
 
 func (t *TransferTask) finishCoord(ctx context.Context, neutral, success bool) {
-	if t.groupID == "" || !t.coordDone.CompareAndSwap(false, true) {
+	gid := t.groupID
+	if gid == "" || !t.coordDone.CompareAndSwap(false, true) {
 		return
 	}
 	if ctx == nil {
@@ -46,10 +47,29 @@ func (t *TransferTask) finishCoord(ctx context.Context, neutral, success bool) {
 		ctx = context.WithoutCancel(ctx)
 	}
 	if neutral {
-		task_group.TransferCoordinator.ReleaseHolder(ctx, t.groupID)
+		task_group.TransferCoordinator.ReleaseHolder(ctx, gid)
 	} else {
-		task_group.TransferCoordinator.Done(ctx, t.groupID, success)
+		task_group.TransferCoordinator.Done(ctx, gid, success)
 	}
+}
+
+func (t *TransferTask) finishCoordAsync(ctx context.Context, neutral, success bool) {
+	gid := t.groupID
+	if gid == "" || !t.coordDone.CompareAndSwap(false, true) {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	} else {
+		ctx = context.WithoutCancel(ctx)
+	}
+	go func() {
+		if neutral {
+			task_group.TransferCoordinator.ReleaseHolder(ctx, gid)
+		} else {
+			task_group.TransferCoordinator.Done(ctx, gid, success)
+		}
+	}()
 }
 
 func (t *TransferTask) Run() error {
@@ -137,7 +157,7 @@ func (t *TransferTask) Cancel() {
 	prevState := t.GetState()
 	t.TaskData.Cancel()
 	if prevState == tache.StatePending || prevState == tache.StateWaitingRetry {
-		go t.finishCoord(t.Ctx(), false, false)
+		t.finishCoordAsync(t.Ctx(), false, false)
 	}
 }
 

@@ -235,3 +235,65 @@ func TestUploadNewCollectionAutoScansAndAppearsTopLevel(t *testing.T) {
 		t.Fatalf("newly uploaded collection %q missing from TopLevel media list", col.FileName)
 	}
 }
+
+func TestWriteScanTargetNestedCollectionAndExistingShow(t *testing.T) {
+	_, sp := incLibrary(t, "/inc-target", "Existing (2020)")
+
+	mustSave := func(it *model.MediaItem) {
+		t.Helper()
+		if err := db.CreateOrUpdateMediaItem(it); err != nil {
+			t.Fatalf("CreateOrUpdateMediaItem(%s/%s): %v", it.FolderPath, it.FileName, err)
+		}
+	}
+	mustSave(&model.MediaItem{FolderPath: "/inc-target/lib", FileName: "Col1", MediaType: model.MediaTypeVideo, VideoType: model.VideoTypeCollection})
+	// Non-collection first child inside Col1 would have misled the old GetMediaItemByFolderPath lookup.
+	mustSave(&model.MediaItem{FolderPath: "/inc-target/lib/Col1", FileName: "FirstMovie", MediaType: model.MediaTypeVideo, VideoType: model.VideoTypeMovie})
+	mustSave(&model.MediaItem{FolderPath: "/inc-target/lib/Col1", FileName: "ShowA", MediaType: model.MediaTypeVideo, VideoType: model.VideoTypeTV})
+	mustSave(&model.MediaItem{FolderPath: "/inc-target/lib/Col1", FileName: "Col2", MediaType: model.MediaTypeVideo, VideoType: model.VideoTypeCollection})
+	mustSave(&model.MediaItem{FolderPath: "/inc-target/lib/Col1/Col2", FileName: "Col3", MediaType: model.MediaTypeVideo, VideoType: model.VideoTypeCollection})
+
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"/inc-target/lib/Col1/ShowA/E05.mkv", "/inc-target/lib/Col1/ShowA"},
+		{"/inc-target/lib/Col1/Col2/NewMovie/m.mkv", "/inc-target/lib/Col1/Col2/NewMovie"},
+		{"/inc-target/lib/Col1/Col2/Col3/DeepShow/E01.mkv", "/inc-target/lib/Col1/Col2/Col3/DeepShow"},
+		{"/inc-target/lib/BrandNewCol/M1/a.mkv", "/inc-target/lib/BrandNewCol"},
+	}
+	for _, tc := range cases {
+		if got := writeScanTarget(sp, tc.in); got != tc.want {
+			t.Errorf("writeScanTarget(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestCreateOrUpdateMediaItemPreservesHiddenWhenKeptScraped(t *testing.T) {
+	incLibrary(t, "/inc-keep-hidden", "Existing (2020)")
+	if err := db.CreateOrUpdateMediaItem(&model.MediaItem{
+		FolderPath: "/inc-keep-hidden/lib",
+		FileName:   "LockedMovie",
+		MediaType:  model.MediaTypeVideo,
+		VideoType:  model.VideoTypeMovie,
+		Locked:     true,
+		Hidden:     false,
+	}); err != nil {
+		t.Fatalf("seed locked item: %v", err)
+	}
+	if err := db.CreateOrUpdateMediaItem(&model.MediaItem{
+		FolderPath: "/inc-keep-hidden/lib",
+		FileName:   "LockedMovie",
+		MediaType:  model.MediaTypeVideo,
+		VideoType:  model.VideoTypeIgnore,
+		Hidden:     true,
+	}); err != nil {
+		t.Fatalf("rescan locked item: %v", err)
+	}
+	got, err := db.GetVideoItemByPath("/inc-keep-hidden/lib/LockedMovie")
+	if err != nil || got == nil {
+		t.Fatalf("GetVideoItemByPath: got=%+v err=%v", got, err)
+	}
+	if got.VideoType != model.VideoTypeMovie || got.Hidden {
+		t.Fatalf("locked item corrupted after rescan: video_type=%s hidden=%v", got.VideoType, got.Hidden)
+	}
+}

@@ -30,8 +30,13 @@ type UploadTask struct {
 	coordDone        atomic.Bool
 }
 
+func (t *UploadTask) CanRestart() error {
+	return errors.New("upload task stream cannot be restarted")
+}
+
 func (t *UploadTask) finishCoord(ctx context.Context, success bool) {
-	if t.groupID == "" || !t.coordDone.CompareAndSwap(false, true) {
+	gid := t.groupID
+	if gid == "" || !t.coordDone.CompareAndSwap(false, true) {
 		return
 	}
 	if ctx == nil {
@@ -39,7 +44,20 @@ func (t *UploadTask) finishCoord(ctx context.Context, success bool) {
 	} else {
 		ctx = context.WithoutCancel(ctx)
 	}
-	task_group.TransferCoordinator.Done(ctx, t.groupID, success)
+	task_group.TransferCoordinator.Done(ctx, gid, success)
+}
+
+func (t *UploadTask) finishCoordAsync(ctx context.Context, success bool) {
+	gid := t.groupID
+	if gid == "" || !t.coordDone.CompareAndSwap(false, true) {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	} else {
+		ctx = context.WithoutCancel(ctx)
+	}
+	go task_group.TransferCoordinator.Done(ctx, gid, success)
 }
 
 func (t *UploadTask) GetName() string {
@@ -71,7 +89,7 @@ func (t *UploadTask) Cancel() {
 	prevState := t.GetState()
 	t.TaskExtension.Cancel()
 	if prevState == tache.StatePending || prevState == tache.StateWaitingRetry {
-		go t.finishCoord(t.Ctx(), false)
+		t.finishCoordAsync(t.Ctx(), false)
 	}
 }
 

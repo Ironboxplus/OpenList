@@ -96,7 +96,7 @@ func (d *Open115) RefreshTokenNow(ctx context.Context, trigger string) error {
 	if _, err := d.client.RefreshWithTrigger(ctx, trigger); err != nil {
 		var apiErr *sdk.Error
 		if errors.As(err, &apiErr) && apiErr.Code != sdk.CodeRefreshFrequently && sdk.Is401Started(apiErr.Code) {
-			d.handleAccessTokenInvalid(d.Addition.AccessToken)
+			d.handleAccessTokenInvalid(d.currentAccessToken())
 		}
 		return err
 	}

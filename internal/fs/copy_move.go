@@ -52,7 +52,8 @@ type FileTransferTask struct {
 }
 
 func (t *FileTransferTask) finishCoord(ctx context.Context, neutral, success bool) {
-	if t.groupID == "" || !t.coordDone.CompareAndSwap(false, true) {
+	gid := t.groupID
+	if gid == "" || !t.coordDone.CompareAndSwap(false, true) {
 		return
 	}
 	if ctx == nil {
@@ -61,10 +62,29 @@ func (t *FileTransferTask) finishCoord(ctx context.Context, neutral, success boo
 		ctx = context.WithoutCancel(ctx)
 	}
 	if neutral {
-		task_group.TransferCoordinator.ReleaseHolder(ctx, t.groupID)
+		task_group.TransferCoordinator.ReleaseHolder(ctx, gid)
 	} else {
-		task_group.TransferCoordinator.Done(ctx, t.groupID, success)
+		task_group.TransferCoordinator.Done(ctx, gid, success)
 	}
+}
+
+func (t *FileTransferTask) finishCoordAsync(ctx context.Context, neutral, success bool) {
+	gid := t.groupID
+	if gid == "" || !t.coordDone.CompareAndSwap(false, true) {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	} else {
+		ctx = context.WithoutCancel(ctx)
+	}
+	go func() {
+		if neutral {
+			task_group.TransferCoordinator.ReleaseHolder(ctx, gid)
+		} else {
+			task_group.TransferCoordinator.Done(ctx, gid, success)
+		}
+	}()
 }
 
 func (t *FileTransferTask) GetName() string {
@@ -115,7 +135,7 @@ func (t *FileTransferTask) Cancel() {
 	prevState := t.GetState()
 	t.TaskData.Cancel()
 	if prevState == tache.StatePending || prevState == tache.StateWaitingRetry {
-		go t.finishCoord(t.Ctx(), false, false)
+		t.finishCoordAsync(t.Ctx(), false, false)
 	}
 }
 
@@ -287,10 +307,14 @@ func transfer(ctx context.Context, taskType taskType, srcObjPath, dstDirPath, ds
 		if err == nil {
 			hasSuccess = true
 		}
-		if taskType == move {
+		if taskType == move && err == nil {
 			task_group.TransferCoordinator.AppendPayload(t.groupID, task_group.SrcPathToRemove(srcObjPath))
 		}
-		task_group.TransferCoordinator.Done(context.WithoutCancel(ctx), t.groupID, hasSuccess)
+		doneOK := hasSuccess
+		if taskType == move {
+			doneOK = err == nil && hasSuccess
+		}
+		task_group.TransferCoordinator.Done(context.WithoutCancel(ctx), t.groupID, doneOK)
 		return nil, err
 	}
 

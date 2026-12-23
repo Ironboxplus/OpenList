@@ -31,7 +31,21 @@ type writeDebouncer struct {
 	seq     uint64
 }
 
-var videoWriteDebouncer = &writeDebouncer{entries: map[string]*debouncedEntry{}}
+var (
+	videoWriteDebouncer = &writeDebouncer{entries: map[string]*debouncedEntry{}}
+	writeHookOnce       sync.Once
+	writeHookCh         = make(chan string, 1024)
+)
+
+func ensureWriteHookWorker() {
+	writeHookOnce.Do(func() {
+		go func() {
+			for p := range writeHookCh {
+				processWrittenPath(p)
+			}
+		}()
+	})
+}
 
 func (d *writeDebouncer) schedule(target string) {
 	delay := WriteScanDebounce
@@ -65,7 +79,20 @@ func (d *writeDebouncer) schedule(target string) {
 // NotifyWrittenPath is registered as an op.WritePathHook so any upload, copy,
 // move, rename, WebDAV or multipart write into a video media library queues a
 // debounced incremental scan of the affected top-level work or collection.
+// Work is dispatched asynchronously so hot upload/copy/move paths never block on SQLite.
 func NotifyWrittenPath(vfsPath string) {
+	if !setting.GetBool(conf.MediaEnabled) {
+		return
+	}
+	ensureWriteHookWorker()
+	select {
+	case writeHookCh <- vfsPath:
+	default:
+		log.Debugf("media write hook queue full, dropping path [%s]", vfsPath)
+	}
+}
+
+func processWrittenPath(vfsPath string) {
 	if !setting.GetBool(conf.MediaEnabled) {
 		return
 	}
@@ -100,19 +127,19 @@ func writeScanTarget(sp *model.MediaScanPath, p string) string {
 		return root
 	}
 	// Walk through already-indexed collection segments (up to maxCollectionDepth)
-	// so uploading a new movie into a nested existing collection targets that
-	// collection (or new sub-entry directly below it), while brand-new collections
-	// target their top-level folder below root.
+	// so uploading a new movie into a nested existing collection or a new episode
+	// into an existing show inside a collection targets that exact member, while
+	// brand-new collections target their top-level folder below root.
 	cur := root
-	for i := 0; i < len(parts) && i < maxCollectionDepth; i++ {
+	for i := 0; i < len(parts); i++ {
 		if parts[i] == "" {
 			break
 		}
 		next := stdpath.Join(cur, parts[i])
-		if i == len(parts)-1 {
+		if i == len(parts)-1 || i >= maxCollectionDepth {
 			return next
 		}
-		item, err := db.GetMediaItemByFolderPath(next)
+		item, err := db.GetVideoItemByPath(next)
 		if err != nil || item == nil || item.VideoType != model.VideoTypeCollection {
 			return next
 		}

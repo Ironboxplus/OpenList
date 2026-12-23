@@ -312,11 +312,16 @@ func CreateOrUpdateMediaItem(item *model.MediaItem) error {
 	// 复用已有记录时清除软删除标记，确保该条目“恢复”为正常记录
 	item.DeletedAt = gorm.DeletedAt{}
 	// 已锁定、已刮削或人工整理过的条目：保留刮削字段和整理信息，防止重新扫描时覆盖
+	keptScraped := false
 	if existing.Locked || existing.ScrapedAt != nil || existing.Source == model.MediaSourceManual {
 		keepScraped(item, &existing)
+		keptScraped = true
 	}
-	// 扫描不覆盖用户手动隐藏的状态；被规则判为“忽略”而隐藏的条目，重新判定为作品后恢复显示
-	if existing.VideoType == model.VideoTypeIgnore && item.VideoType != model.VideoTypeIgnore {
+	// 扫描不覆盖用户手动隐藏的状态；已锁定/已刮削条目不被不可信扫描误标为隐藏；
+	// 被规则判为“忽略”而隐藏的条目，重新判定为作品后恢复显示
+	if keptScraped {
+		item.Hidden = existing.Hidden
+	} else if existing.VideoType == model.VideoTypeIgnore && item.VideoType != model.VideoTypeIgnore {
 		item.Hidden = false
 	} else {
 		item.Hidden = existing.Hidden || item.Hidden

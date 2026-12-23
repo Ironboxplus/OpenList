@@ -113,6 +113,7 @@ func (t *ArchiveDownloadTask) RunWithoutPushUploadTask() (*ArchiveContentUploadT
 	}
 	err = tool.Decompress(ss, dir, t.ArchiveInnerArgs, decompressUp)
 	if err != nil {
+		_ = os.RemoveAll(dir)
 		return nil, err
 	}
 	baseName := strings.TrimSuffix(srcObj.GetName(), stdpath.Ext(srcObj.GetName()))
@@ -143,7 +144,7 @@ type ArchiveContentUploadTask struct {
 	DstActualPath   string
 	dstStorage      driver.Driver
 	DstStorageMp    string
-	finalized       bool
+	finalized       atomic.Bool
 	groupID         string
 	overwrite       bool
 	coordDone       atomic.Bool
@@ -151,14 +152,15 @@ type ArchiveContentUploadTask struct {
 }
 
 func (t *ArchiveContentUploadTask) CanRestart() error {
-	if t.finalized {
+	if t.finalized.Load() {
 		return fmt.Errorf("archive temp file already removed")
 	}
 	return nil
 }
 
 func (t *ArchiveContentUploadTask) finishCoord(ctx context.Context, neutral, success bool) {
-	if t.groupID == "" || !t.coordDone.CompareAndSwap(false, true) {
+	gid := t.groupID
+	if gid == "" || !t.coordDone.CompareAndSwap(false, true) {
 		return
 	}
 	if ctx == nil {
@@ -167,10 +169,29 @@ func (t *ArchiveContentUploadTask) finishCoord(ctx context.Context, neutral, suc
 		ctx = context.WithoutCancel(ctx)
 	}
 	if neutral {
-		task_group.TransferCoordinator.ReleaseHolder(ctx, t.groupID)
+		task_group.TransferCoordinator.ReleaseHolder(ctx, gid)
 	} else {
-		task_group.TransferCoordinator.Done(ctx, t.groupID, success)
+		task_group.TransferCoordinator.Done(ctx, gid, success)
 	}
+}
+
+func (t *ArchiveContentUploadTask) finishCoordAsync(ctx context.Context, neutral, success bool) {
+	gid := t.groupID
+	if gid == "" || !t.coordDone.CompareAndSwap(false, true) {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	} else {
+		ctx = context.WithoutCancel(ctx)
+	}
+	go func() {
+		if neutral {
+			task_group.TransferCoordinator.ReleaseHolder(ctx, gid)
+		} else {
+			task_group.TransferCoordinator.Done(ctx, gid, success)
+		}
+	}()
 }
 
 func (t *ArchiveContentUploadTask) GetName() string {
@@ -310,7 +331,7 @@ func (t *ArchiveContentUploadTask) Cancel() {
 	prevState := t.GetState()
 	t.TaskExtension.Cancel()
 	if prevState == tache.StatePending || prevState == tache.StateWaitingRetry {
-		go t.finishCoord(t.Ctx(), false, false)
+		t.finishCoordAsync(t.Ctx(), false, false)
 	}
 	if !conf.Conf.Tasks.AllowRetryCanceled && !t.IsRestarting() {
 		t.deleteSrcFile()
@@ -318,9 +339,8 @@ func (t *ArchiveContentUploadTask) Cancel() {
 }
 
 func (t *ArchiveContentUploadTask) deleteSrcFile() {
-	if !t.finalized {
+	if t.finalized.CompareAndSwap(false, true) {
 		_ = os.RemoveAll(t.FilePath)
-		t.finalized = true
 	}
 }
 

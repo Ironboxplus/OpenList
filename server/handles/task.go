@@ -155,6 +155,7 @@ func getBatchHandler[T task.TaskExtensionInfo](manager task.Manager[T], callback
 var restartCancelWait = 2 * time.Second
 
 type restartableTask interface {
+	TryBeginRestart() bool
 	SetRestarting(bool)
 	IsSettledForRestart(hasOnFailed bool) bool
 	ResetCtxForRestart()
@@ -193,16 +194,26 @@ func restartTasksBatch[T task.TaskExtensionInfo](ctx context.Context, manager ta
 			// would leave it stuck canceling until popped.
 			continue
 		case tache.StateCanceled, tache.StateFailed:
-			_, hasOnFailed := any(t).(tache.OnFailed)
-			if r, ok := any(t).(restartableTask); ok && !r.IsSettledForRestart(hasOnFailed) {
-				r.SetRestarting(true)
-				waiting = append(waiting, pendingItem{t: t, id: id, hasOnFailed: hasOnFailed})
+			if r, ok := any(t).(restartableTask); ok {
+				if !r.TryBeginRestart() {
+					retErrs[id] = "restart already in progress"
+					continue
+				}
+				_, hasOnFailed := any(t).(tache.OnFailed)
+				if !r.IsSettledForRestart(hasOnFailed) {
+					waiting = append(waiting, pendingItem{t: t, id: id, hasOnFailed: hasOnFailed})
+				} else {
+					ready = append(ready, t)
+				}
 			} else {
 				ready = append(ready, t)
 			}
 		default:
 			if r, ok := any(t).(restartableTask); ok {
-				r.SetRestarting(true)
+				if !r.TryBeginRestart() {
+					retErrs[id] = "restart already in progress"
+					continue
+				}
 			}
 			manager.Cancel(id)
 			_, hasOnFailed := any(t).(tache.OnFailed)
@@ -236,9 +247,6 @@ func restartTasksBatch[T task.TaskExtensionInfo](ctx context.Context, manager ta
 					settled = s == tache.StateCanceled || s == tache.StateFailed
 				}
 				if settled {
-					if r, ok := any(item.t).(restartableTask); ok {
-						r.SetRestarting(false)
-					}
 					ready = append(ready, item.t)
 				} else {
 					next = append(next, item)
@@ -273,6 +281,7 @@ func restartTasksBatch[T task.TaskExtensionInfo](ctx context.Context, manager ta
 	for _, t := range ready {
 		if r, ok := any(t).(restartableTask); ok {
 			r.ResetCtxForRestart()
+			r.SetRestarting(false)
 		}
 		manager.Retry(t.GetID())
 	}
@@ -317,6 +326,12 @@ func taskRoute[T task.TaskExtensionInfo](g *gin.RouterGroup, manager task.Manage
 		common.SuccessResp(c)
 	}))
 	g.POST("/retry", getTargetedHandler(manager, func(c *gin.Context, task T) {
+		if chk, ok := any(task).(restartCheckTask); ok {
+			if err := chk.CanRestart(); err != nil {
+				common.ErrorResp(c, err, 400)
+				return
+			}
+		}
 		manager.Retry(task.GetID())
 		common.SuccessResp(c)
 	}))
@@ -326,9 +341,34 @@ func taskRoute[T task.TaskExtensionInfo](g *gin.RouterGroup, manager task.Manage
 	g.POST("/delete_some", getBatchHandler(manager, func(task T) {
 		manager.Remove(task.GetID())
 	}))
-	g.POST("/retry_some", getBatchHandler(manager, func(task T) {
-		manager.Retry(task.GetID())
-	}))
+	g.POST("/retry_some", func(c *gin.Context) {
+		isAdmin, uid, ok := getUserInfo(c)
+		if !ok {
+			common.ErrorStrResp(c, "user invalid", 401)
+			return
+		}
+		var tids []string
+		if err := c.ShouldBind(&tids); err != nil {
+			common.ErrorStrResp(c, "invalid request format", 400)
+			return
+		}
+		retErrs := make(map[string]string)
+		for _, tid := range tids {
+			t, ok := manager.GetByID(tid)
+			if !ok || !isTaskOwner(t, isAdmin, uid) {
+				retErrs[tid] = "task not found"
+				continue
+			}
+			if chk, ok := any(t).(restartCheckTask); ok {
+				if err := chk.CanRestart(); err != nil {
+					retErrs[tid] = err.Error()
+					continue
+				}
+			}
+			manager.Retry(t.GetID())
+		}
+		common.SuccessResp(c, retErrs)
+	})
 	g.POST("/restart_some", func(c *gin.Context) {
 		isAdmin, uid, ok := getUserInfo(c)
 		if !ok {

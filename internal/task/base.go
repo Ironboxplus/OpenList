@@ -105,6 +105,10 @@ func (t *TaskExtension) MarkRunEnd() {
 	t.inRun.Store(false)
 }
 
+func (t *TaskExtension) TryBeginRestart() bool {
+	return t.restarting.CompareAndSwap(false, true)
+}
+
 func (t *TaskExtension) SetRestarting(v bool) {
 	t.restarting.Store(v)
 }
