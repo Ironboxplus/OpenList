@@ -27,6 +27,7 @@ func TestPublicStatus(t *testing.T) {
 	tests := []struct{ name, in, want string }{
 		{"work", op.WORK, op.WORK},
 		{"disabled", op.DISABLED, op.DISABLED},
+		{"reloading", op.RELOADING, op.RELOADING},
 		{"empty", "", storageStatusError},
 		{"provider error text", leakyStatus, storageStatusError},
 	}

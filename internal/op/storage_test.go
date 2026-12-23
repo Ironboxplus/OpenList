@@ -2,6 +2,7 @@ package op_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -148,6 +149,7 @@ var (
 	blockingDropMu      sync.Mutex
 	blockingDropEntered chan struct{}
 	blockingDropRelease chan struct{}
+	blockingDropErr     error
 )
 
 func (d *blockingDropDriver) Config() driver.Config {
@@ -157,7 +159,8 @@ func (d *blockingDropDriver) GetAddition() driver.Additional { return &d.additio
 func (d *blockingDropDriver) Init(context.Context) error     { return nil }
 func (d *blockingDropDriver) Drop(context.Context) error {
 	blockingDropMu.Lock()
-	entered, release := blockingDropEntered, blockingDropRelease
+	entered, release, retErr := blockingDropEntered, blockingDropRelease, blockingDropErr
+	blockingDropErr = nil
 	blockingDropMu.Unlock()
 	if entered != nil {
 		select {
@@ -169,7 +172,7 @@ func (d *blockingDropDriver) Drop(context.Context) error {
 	if release != nil {
 		<-release
 	}
-	return nil
+	return retErr
 }
 func (d *blockingDropDriver) List(context.Context, model.Obj, model.ListArgs) ([]model.Obj, error) {
 	return nil, nil
@@ -212,9 +215,13 @@ func TestUpdateStorageDoesNotReportWorkWhileDropping(t *testing.T) {
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unlockRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	defer unlockRelease()
 	blockingDropMu.Lock()
 	blockingDropEntered = entered
 	blockingDropRelease = release
+	blockingDropErr = nil
 	blockingDropMu.Unlock()
 
 	updated := *row
@@ -234,18 +241,22 @@ func TestUpdateStorageDoesNotReportWorkWhileDropping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetStorageById during Drop: %v", err)
 	}
-	if midRow.Status == op.WORK {
-		close(release)
+	if midRow.Status != op.RELOADING {
+		unlockRelease()
 		<-done
-		t.Fatalf("db status remained %q while UpdateStorage was blocked in Drop", midRow.Status)
+		t.Fatalf("db status during Drop = %q, want %q", midRow.Status, op.RELOADING)
 	}
-	if st, err := op.GetStorageByMountPath(mount); err == nil && st.GetStorage().Status == op.WORK {
-		close(release)
+	if st, err := op.GetStorageByMountPath(mount); err != nil {
+		unlockRelease()
 		<-done
-		t.Fatalf("in-memory storage status remained %q while UpdateStorage was blocked in Drop", st.GetStorage().Status)
+		t.Fatalf("GetStorageByMountPath during Drop: %v", err)
+	} else if got := op.StorageStatus(st); got != op.RELOADING {
+		unlockRelease()
+		<-done
+		t.Fatalf("in-memory storage status during Drop = %q, want %q", got, op.RELOADING)
 	}
 
-	close(release)
+	unlockRelease()
 	if err := <-done; err != nil {
 		t.Fatalf("UpdateStorage failed: %v", err)
 	}
@@ -255,5 +266,94 @@ func TestUpdateStorageDoesNotReportWorkWhileDropping(t *testing.T) {
 	}
 	if afterRow.Status != op.WORK {
 		t.Fatalf("db status after UpdateStorage = %q, want %q", afterRow.Status, op.WORK)
+	}
+}
+
+// If Drop fails while UpdateStorage is renaming a mount path, the storage must
+// remain addressable under its old mount path in both DB and memory (not orphaned).
+func TestUpdateStorageRenameDropFailureDoesNotOrphanStorage(t *testing.T) {
+	blockingDropOnce.Do(func() {
+		op.RegisterDriver(func() driver.Driver { return &blockingDropDriver{} })
+	})
+	ctx := context.Background()
+	oldMount := "/rename-drop-fail-old"
+	newMount := "/rename-drop-fail-new"
+	id, err := op.CreateStorage(ctx, model.Storage{
+		Driver:    "BlockingDropTest",
+		MountPath: oldMount,
+		Addition:  "{}",
+	})
+	if err != nil {
+		t.Fatalf("CreateStorage: %v", err)
+	}
+	t.Cleanup(func() {
+		blockingDropMu.Lock()
+		blockingDropEntered = nil
+		blockingDropRelease = nil
+		blockingDropErr = nil
+		blockingDropMu.Unlock()
+		_ = op.DeleteStorageById(ctx, id)
+	})
+
+	row, err := db.GetStorageById(id)
+	if err != nil {
+		t.Fatalf("GetStorageById: %v", err)
+	}
+	blockingDropMu.Lock()
+	blockingDropErr = errors.New("simulated drop cancel")
+	blockingDropMu.Unlock()
+
+	renamed := *row
+	renamed.MountPath = newMount
+	if err := op.UpdateStorage(ctx, renamed); err == nil {
+		t.Fatal("UpdateStorage succeeded despite Drop error")
+	}
+	afterRow, err := db.GetStorageById(id)
+	if err != nil {
+		t.Fatalf("GetStorageById after failed rename: %v", err)
+	}
+	if afterRow.MountPath != oldMount {
+		t.Fatalf("DB mount_path changed to %q after failed Drop, want %q", afterRow.MountPath, oldMount)
+	}
+	if _, err := op.GetStorageByMountPath(oldMount); err != nil {
+		t.Fatalf("old mount %q orphaned from storagesMap after failed Drop: %v", oldMount, err)
+	}
+	if err := op.DeleteStorageById(ctx, id); err != nil {
+		t.Fatalf("DeleteStorageById after failed rename Drop: %v", err)
+	}
+}
+
+// An ephemeral driver (ID == 0, such as a cluster credential probe) must never
+// be persisted to the storage table.
+func TestMustSaveDriverStorageIgnoresZeroID(t *testing.T) {
+	ctx := context.Background()
+	mount := "/zero-id-probe-guard"
+	id, err := op.CreateStorage(ctx, model.Storage{
+		Driver:    "BlockingDropTest",
+		MountPath: mount,
+		Addition:  "{}",
+		Remark:    "original",
+	})
+	if err != nil {
+		t.Fatalf("CreateStorage: %v", err)
+	}
+	t.Cleanup(func() { _ = op.DeleteStorageById(ctx, id) })
+
+	ephemeral := &blockingDropDriver{}
+	ephemeral.Storage = model.Storage{
+		ID:        0,
+		Driver:    "BlockingDropTest",
+		MountPath: mount,
+		Addition:  "{}",
+		Remark:    "corrupted-by-probe",
+	}
+	op.MustSaveDriverStorage(ephemeral)
+
+	row, err := db.GetStorageById(id)
+	if err != nil {
+		t.Fatalf("GetStorageById: %v", err)
+	}
+	if row.Remark != "original" {
+		t.Fatalf("ephemeral ID=0 save mutated DB row remark to %q", row.Remark)
 	}
 }

@@ -26,6 +26,13 @@ import (
 // so it should actually be a storage, just wrapped by the driver
 var storagesMap generic_sync.MapOf[string, driver.Driver]
 
+func StorageStatus(d driver.Driver) string {
+	if d == nil || d.GetStorage() == nil {
+		return ""
+	}
+	return d.GetStorage().Status
+}
+
 func GetAllStorages() []driver.Driver {
 	return storagesMap.Values()
 }
