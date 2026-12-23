@@ -1,7 +1,8 @@
 package op
 
 const (
-	WORK     = "work"
-	DISABLED = "disabled"
-	RootName = "root"
+	WORK      = "work"
+	DISABLED  = "disabled"
+	RELOADING = "reloading"
+	RootName  = "root"
 )

@@ -336,59 +336,20 @@ func (d *Open115) Get(ctx context.Context, path string) (model.Obj, error) {
 	resp, err := d.client.GetFolderInfoByPath(ctx, path)
 	if err != nil {
 		if isObjectNotFound(err) {
-			// path metadata may be transiently unavailable; fall back to the parent listing
-			return d.getFromParent(ctx, path, "")
+			// GetFolderInfoByPath is folder-oriented and returns empty data for
+			// files or transiently missing path metadata. Defer to op.Get's
+			// list-based path so the parent listing is cached in op.Cache.dirCache
+			// instead of being listed uncached on every call.
+			return nil, errs.NotImplement
 		}
 		return nil, err
 	}
 	if resp.FileID == "" {
-		return nil, errs.ObjectNotFound
+		return nil, errs.NotImplement
 	}
 	log.Debugf("[115] GetFolderInfoByPath(%s) => Size=%q FileCategory=%q FileID=%s",
 		path, resp.Size, resp.FileCategory, resp.FileID)
 	return fromFolderInfo(resp)
-}
-
-// getFromParent resolves path (or the entry with the given id) by listing its
-// parent directory. Every API call goes through d.waitAPI, the single rate-limit gate.
-func (d *Open115) getFromParent(ctx context.Context, path, id string) (model.Obj, error) {
-	path = stdpath.Clean(path)
-	if path == "/" || path == "." {
-		// the root has no parent to list; without this a lookup that stays
-		// "not found" up to the root would recurse forever
-		return nil, errs.ObjectNotFound
-	}
-	parent, name := stdpath.Split(path)
-	parent = stdpath.Clean(parent)
-	parentID := d.GetRootId()
-	if stdpath.Clean(parent) != stdpath.Clean(d.parentPath) {
-		if err := d.waitAPI(ctx, "GetFromParent"); err != nil {
-			return nil, err
-		}
-		parentInfo, err := d.client.GetFolderInfoByPath(ctx, parent)
-		if err != nil {
-			if !isObjectNotFound(err) {
-				return nil, err
-			}
-			parentObj, err := d.getFromParent(ctx, parent, "")
-			if err != nil {
-				return nil, err
-			}
-			parentID = parentObj.GetID()
-		} else {
-			parentID = parentInfo.FileID
-		}
-	}
-	files, err := d.List(ctx, &Obj{Fid: parentID, Fc: "0"}, model.ListArgs{})
-	if err != nil {
-		return nil, err
-	}
-	for _, file := range files {
-		if (id != "" && file.GetID() == id) || (id == "" && file.GetName() == name) {
-			return file, nil
-		}
-	}
-	return nil, errs.ObjectNotFound
 }
 
 func (d *Open115) MakeDir(ctx context.Context, parentDir model.Obj, dirName string) (model.Obj, error) {

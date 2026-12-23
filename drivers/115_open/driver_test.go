@@ -1,11 +1,11 @@
 package _115_open
 
 import (
-	"github.com/OpenListTeam/OpenList/v4/internal/lane"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/OpenListTeam/OpenList/v4/internal/lane"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -628,16 +628,16 @@ func newTestOpen115(t *testing.T, removeWay string, responder http.HandlerFunc) 
 	})
 
 	return &Open115{
-			Addition: Addition{
-				RemoveWay: removeWay,
-				PageSize:  1,
-			},
-			client: client,
-		}, func() []recordedRequest {
-			mu.Lock()
-			defer mu.Unlock()
-			return append([]recordedRequest(nil), requests...)
-		}
+		Addition: Addition{
+			RemoveWay: removeWay,
+			PageSize:  1,
+		},
+		client: client,
+	}, func() []recordedRequest {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]recordedRequest(nil), requests...)
+	}
 }
 
 func writeSDKSuccess(t *testing.T, w http.ResponseWriter, data any) {
@@ -1214,17 +1214,28 @@ func TestPutRateLimitsPreHashPath(t *testing.T) {
 
 func TestGetReturnsObjectNotFoundForEmptyData(t *testing.T) {
 	driver, _ := newTestOpen115(t, "trash", func(w http.ResponseWriter, r *http.Request) {
-		// 115 returns empty array when path doesn't exist
-		writeSDKSuccess(t, w, []any{})
+		switch r.URL.Path {
+		case "/open/ufile/files":
+			writeSDKResponse(t, w, map[string]any{"state": true, "count": 0, "data": []any{}})
+		default:
+			// 115 returns empty array when path doesn't exist
+			writeSDKSuccess(t, w, []any{})
+		}
 	})
 	driver.parentPath = ""
+	driver.Storage.ID = 9103
+	driver.Storage.MountPath = "/115-empty-get-test"
+	driver.Storage.CacheExpiration = 30
+	driver.Storage.SetStatus(op.WORK)
+	t.Cleanup(func() { op.Cache.DeleteDirectoryTree(driver, "/") })
 
-	_, err := driver.Get(context.Background(), "/nonexistent/path")
-	if err == nil {
-		t.Fatal("expected error, got nil")
+	// driver.Get defers to op.Get's cached list path with errs.NotImplement so
+	// ancestor listings land in op.Cache.dirCache instead of being discarded.
+	if _, err := driver.Get(context.Background(), "/nonexistent/path"); !errors.Is(err, errs.NotImplement) {
+		t.Fatalf("driver.Get expected NotImplement, got: %v", err)
 	}
-	if !errors.Is(err, errs.ObjectNotFound) {
-		t.Fatalf("expected ObjectNotFound, got: %v", err)
+	if _, err := op.Get(context.Background(), driver, "/nonexistent/path"); !errors.Is(err, errs.ObjectNotFound) {
+		t.Fatalf("op.Get expected ObjectNotFound, got: %v", err)
 	}
 }
 

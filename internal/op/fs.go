@@ -303,14 +303,19 @@ func Get(ctx context.Context, storage driver.Driver, path string, excludeTempObj
 		}
 	}
 
-	// get the obj directly without list so that we can reduce the io
-	if g, ok := storage.(driver.Getter); ok {
-		obj, err := g.Get(ctx, path)
-		if err == nil {
-			return obj, nil
-		}
-		if !errs.IsNotImplementError(err) && !errs.IsNotSupportError(err) {
-			return nil, errors.WithMessage(err, "failed to get obj")
+	// get the obj directly without list so that we can reduce the io.
+	// Skip when the parent directory is already cached in dirCache (and not
+	// refreshing): a missing entry in a cached directory should not bypass
+	// dirCache to trigger remote Get/list calls on every miss.
+	if !dirCacheExists || refreshList {
+		if g, ok := storage.(driver.Getter); ok {
+			obj, err := g.Get(ctx, path)
+			if err == nil {
+				return obj, nil
+			}
+			if !errs.IsNotImplementError(err) && !errs.IsNotSupportError(err) {
+				return nil, errors.WithMessage(err, "failed to get obj")
+			}
 		}
 	}
 

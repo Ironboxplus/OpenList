@@ -231,6 +231,9 @@ func UpdateStorage(ctx context.Context, storage model.Storage) error {
 	}
 	storage.Modified = time.Now()
 	storage.MountPath = utils.FixAndCleanPath(storage.MountPath)
+	if !storage.Disabled {
+		storage.SetStatus(RELOADING)
+	}
 	callStoragePreSaveHooks(storage)
 	err = db.UpdateStorage(&storage)
 	if err != nil {
@@ -243,6 +246,9 @@ func UpdateStorage(ctx context.Context, storage model.Storage) error {
 	if err != nil {
 		return errors.WithMessage(err, "failed get storage driver")
 	}
+	// Mark the live in-memory driver reloading before Drop so neither DB nor
+	// memory claims "work" while Drop is running (for example closing a cfs volume).
+	storageDriver.GetStorage().SetStatus(RELOADING)
 	// Storage settings may change which objects are exposed at the same mount
 	// path, so cached entries must be discarded before reinitializing the driver.
 	Cache.DeleteDirectoryTree(storageDriver, "/")
@@ -253,6 +259,9 @@ func UpdateStorage(ctx context.Context, storage model.Storage) error {
 	}
 	err = storageDriver.Drop(ctx)
 	if err != nil {
+		storage.SetStatus(err.Error())
+		storageDriver.GetStorage().SetStatus(err.Error())
+		_ = db.UpdateStorageStatus(storage.ID, storage.Status)
 		return errors.Wrapf(err, "failed drop storage")
 	}
 
