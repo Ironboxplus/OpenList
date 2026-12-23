@@ -227,7 +227,7 @@ func (t *TaskExtension) GetTotalBytes() int64 {
 
 func (t *TaskExtension) SetRetry(retry int, maxRetry int) {
 	t.Base.SetRetry(retry, maxRetry)
-	if retry > 0 || !conf.Conf.Tasks.AllowRetryCanceled || t.Ctx() == nil {
+	if retry > 0 || conf.Conf == nil || !conf.Conf.Tasks.AllowRetryCanceled || t.Ctx() == nil {
 		return
 	}
 	select {

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/task_group"
 	"github.com/OpenListTeam/tache"
 	"github.com/google/uuid"
@@ -48,6 +49,10 @@ func TestArchiveContentUploadTaskAtomicFinalized(t *testing.T) {
 }
 
 func TestFileTransferTaskCancelCapturesGroupIDBeforeSetRetry(t *testing.T) {
+	prevConf := conf.Conf
+	conf.Conf = conf.DefaultConfig(t.TempDir())
+	t.Cleanup(func() { conf.Conf = prevConf })
+
 	oldGID := uuid.NewString()
 	task_group.TransferCoordinator.AddTask(oldGID, nil)
 
