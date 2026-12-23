@@ -326,6 +326,9 @@ func TestUpdateStorageRenameDropFailureDoesNotOrphanStorage(t *testing.T) {
 // An ephemeral driver (ID == 0, such as a cluster credential probe) must never
 // be persisted to the storage table.
 func TestMustSaveDriverStorageIgnoresZeroID(t *testing.T) {
+	blockingDropOnce.Do(func() {
+		op.RegisterDriver(func() driver.Driver { return &blockingDropDriver{} })
+	})
 	ctx := context.Background()
 	mount := "/zero-id-probe-guard"
 	id, err := op.CreateStorage(ctx, model.Storage{

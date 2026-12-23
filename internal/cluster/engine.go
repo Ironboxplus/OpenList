@@ -289,9 +289,10 @@ func (m *Manager) selfNodeInfo() *nodeInfo {
 	cfg := m.cfgStore.get()
 	var sts []storageInfo
 	for _, d := range op.GetAllStorages() {
-		st := d.GetStorage()
-		info := storageInfoOf(*st)
-		info.CredHash, info.CredVer = m.heldCred(*st)
+		st := *d.GetStorage()
+		st.Status = op.StorageStatus(d)
+		info := storageInfoOf(st)
+		info.CredHash, info.CredVer = m.heldCred(st)
 		sts = append(sts, info)
 	}
 	sort.Slice(sts, func(i, j int) bool { return sts[i].MountPath < sts[j].MountPath })

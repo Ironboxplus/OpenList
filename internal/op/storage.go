@@ -156,6 +156,7 @@ func initStorage(ctx context.Context, storage model.Storage, storageDriver drive
 			errInfo := fmt.Sprintf("[panic] err: %v\nstack: %s\n", err, getCurrentGoroutineStack())
 			log.Errorf("panic init storage: %s", errInfo)
 			driverStorage.SetStatus(errInfo)
+			clearStorageLiveStatus(storageDriver)
 			MustSaveDriverStorage(storageDriver)
 			storagesMap.Store(driverStorage.MountPath, storageDriver)
 		}
@@ -198,6 +199,10 @@ func initStorage(ctx context.Context, storage model.Storage, storageDriver drive
 	} else {
 		driverStorage.SetStatus(WORK)
 	}
+	// Clear any transient RELOADING override only after final status is written
+	// on driverStorage, so readers never observe a stale "work" flash or race
+	// while Drop/Init is running.
+	clearStorageLiveStatus(storageDriver)
 	// Put it in the map last: whoever finds it there must see the final status,
 	// not the one stored in the database by the previous run.
 	storagesMap.Store(driverStorage.MountPath, storageDriver)
@@ -270,15 +275,18 @@ func DisableStorage(ctx context.Context, id uint) error {
 		go callStorageHooks("update", storageDriver)
 		return errors.Wrap(err, "failed drop storage")
 	}
-	clearStorageLiveStatus(storageDriver)
-	// delete the storage in the memory
+	// delete the storage in the memory before clearing the transient live status
+	// override so a dropped driver can never briefly flash "work" again.
 	storage.Disabled = true
 	storage.SetStatus(DISABLED)
 	err = db.UpdateStorage(storage)
 	if err != nil {
+		errStatus := formatStorageErr(storageDriver, err)
+		setStorageLiveStatus(storageDriver, errStatus)
 		return errors.WithMessage(err, "failed update storage in db")
 	}
 	storagesMap.Delete(storage.MountPath)
+	clearStorageLiveStatus(storageDriver)
 	go callStorageHooks("del", storageDriver)
 	return nil
 }
@@ -339,8 +347,8 @@ func UpdateStorage(ctx context.Context, storage model.Storage) error {
 	}
 
 	if storage.Disabled {
-		clearStorageLiveStatus(storageDriver)
 		storagesMap.Delete(oldStorage.MountPath)
+		clearStorageLiveStatus(storageDriver)
 		storage.SetStatus(DISABLED)
 		callStoragePreSaveHooks(storage)
 		if err := db.UpdateStorage(&storage); err != nil {
@@ -361,7 +369,8 @@ func UpdateStorage(ctx context.Context, storage model.Storage) error {
 	if oldStorage.MountPath != storage.MountPath {
 		storagesMap.Delete(oldStorage.MountPath)
 	}
-	clearStorageLiveStatus(storageDriver)
+	// Keep RELOADING in storageLiveStatus throughout initStorage; initStorage
+	// clears it once the final status has been recorded on driverStorage.
 	err = initStorage(ctx, storage, storageDriver)
 	go callStorageHooks("update", storageDriver)
 	log.Debugf("storage %+v is update", storageDriver)
@@ -387,9 +396,9 @@ func DeleteStorageById(ctx context.Context, id uint) error {
 		if err := storageDriver.Drop(ctx); err != nil {
 			dropErr = errors.Wrapf(err, "failed drop storage")
 		}
-		clearStorageLiveStatus(storageDriver)
-		// delete the storage in the memory
+		// delete the storage in the memory before clearing live status
 		storagesMap.Delete(storage.MountPath)
+		clearStorageLiveStatus(storageDriver)
 		Cache.DeleteDirectoryTree(storageDriver, "/")
 		Cache.InvalidateStorageDetails(storageDriver)
 		go callStorageHooks("del", storageDriver)
