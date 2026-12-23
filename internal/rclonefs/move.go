@@ -72,7 +72,7 @@ func moveWithin(ctx context.Context, srcFull, dstFull string, cant error) error 
 			// Moving under srcName before renaming would collide with or overwrite
 			// an existing entry already named srcName in dstDirActual; defer to
 			// rclone's copy+delete fallback instead of clobbering it.
-			if _, err := op.Get(ctx, storage, stdpath.Join(dstDirActual, srcName)); err == nil {
+			if _, err := op.Get(ctx, storage, stdpath.Join(dstDirActual, srcName)); err == nil || !errs.IsObjectNotFound(err) {
 				return cant
 			}
 		}

@@ -21,8 +21,15 @@ import (
 // Obj
 type ObjsUpdateHook = func(ctx context.Context, parent string, objs []model.Obj)
 
+// WritePathHook is a lightweight, I/O-free notification fired whenever a file
+// or folder lands at vfsPath via any OpenList write path (Put, PutURL, Copy,
+// Move, Rename), independent of HandleHookAfterWriting and SkipHookKey.
+type WritePathHook func(vfsPath string)
+
 var (
-	objsUpdateHooks = make([]ObjsUpdateHook, 0)
+	objsUpdateHooks  = make([]ObjsUpdateHook, 0)
+	writePathHooksMu sync.RWMutex
+	writePathHooks   = make([]WritePathHook, 0)
 )
 
 func RegisterObjsUpdateHook(hook ObjsUpdateHook) {
@@ -32,6 +39,32 @@ func RegisterObjsUpdateHook(hook ObjsUpdateHook) {
 func HandleObjsUpdateHook(ctx context.Context, parent string, objs []model.Obj) {
 	for _, hook := range objsUpdateHooks {
 		hook(ctx, parent, objs)
+	}
+}
+
+func RegisterWritePathHook(hook WritePathHook) {
+	writePathHooksMu.Lock()
+	writePathHooks = append(writePathHooks, hook)
+	writePathHooksMu.Unlock()
+}
+
+func NotifyWritePath(storage driver.Driver, actualPath string) {
+	if storage == nil {
+		return
+	}
+	full := utils.GetFullPath(storage.GetStorage().MountPath, actualPath)
+	if strings.Contains(full, "/.openlist-copy-") || strings.HasSuffix(full, ".openlist_to_delete") {
+		return
+	}
+	writePathHooksMu.RLock()
+	if len(writePathHooks) == 0 {
+		writePathHooksMu.RUnlock()
+		return
+	}
+	hooks := append([]WritePathHook(nil), writePathHooks...)
+	writePathHooksMu.RUnlock()
+	for _, h := range hooks {
+		h(full)
 	}
 }
 

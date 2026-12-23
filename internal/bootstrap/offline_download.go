@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"github.com/OpenListTeam/OpenList/v4/internal/media"
 	"github.com/OpenListTeam/OpenList/v4/internal/offline_download/tool"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 )
 
@@ -17,4 +18,7 @@ func InitOfflineDownloadTools() {
 	}
 	// a finished download that landed in a video library is added to it
 	tool.RegisterDownloadedHook(media.QueueDownloadScan)
+	// any direct/WebDAV/multipart/copy/move/rename write into a video library
+	// schedules a debounced incremental scan of the affected work or collection
+	op.RegisterWritePathHook(media.NotifyWrittenPath)
 }

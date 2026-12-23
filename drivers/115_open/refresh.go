@@ -41,14 +41,14 @@ func (d *Open115) onRefreshResult(mount string, ev sdk.RefreshEvent) {
 		NewRefreshHash:    ev.NewRefreshHash,
 	}
 	if ev.Outcome == sdk.RefreshOK {
-		rep.AccessTokenHash = op.TokenHash(d.Addition.AccessToken)
+		rep.AccessTokenHash = op.TokenHash(d.currentAccessToken())
 	}
 	if ev.Outcome != sdk.RefreshSkippedPolicy {
 		d.refresh.policySkipToken.Store(nil)
 	}
 	switch ev.Outcome {
 	case sdk.RefreshSkippedPolicy:
-		tok := d.Addition.AccessToken
+		tok := d.currentAccessToken()
 		d.refresh.policySkipToken.Store(&tok)
 		d.logSkip("refresh skipped (not the group refresher)", mount, ev)
 		op.ReportRefresh(rep)

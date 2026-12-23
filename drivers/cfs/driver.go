@@ -360,6 +360,9 @@ func (d *Cfs) Put(ctx context.Context, dstDir model.Obj, s model.FileStreamer, u
 		if err != nil {
 			return err
 		}
+		if rf, ok := f.(*rangeFile); ok {
+			defer rf.Close()
+		}
 		r = struct {
 			io.Reader
 			io.Seeker

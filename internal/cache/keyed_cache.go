@@ -86,11 +86,14 @@ func (c *KeyedCache[T]) Pop(key string) (T, bool) {
 func (c *KeyedCache[T]) PopPrefix(prefix string) map[string]T {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if prefix != "/" {
+		prefix = strings.TrimSuffix(prefix, "/")
+	}
 	var sub string
 	if prefix == "/" {
 		sub = "/"
 	} else {
-		sub = strings.TrimSuffix(prefix, "/") + "/"
+		sub = prefix + "/"
 	}
 	out := make(map[string]T)
 	for k, entry := range c.entries {

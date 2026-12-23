@@ -335,14 +335,23 @@ func scanPathIncrementally(ctx context.Context, p string) ([]model.MediaScanJobI
 	if sp == nil {
 		return nil, false, ErrNotInLibrary // the library went away since the request
 	}
-	targets, depth, err := incrementalTargets(ctx, sp, p)
+	targets, depth, refreshed, err := incrementalTargets(ctx, sp, p)
 	if err != nil || len(targets) == 0 {
 		return nil, false, err
 	}
 	before := map[string]string{}
+	forgotParent := map[string]bool{}
 	for _, t := range targets {
 		if it, err := db.GetVideoItemByPath(t); err == nil && it != nil {
 			before[t] = fingerprint(it)
+		}
+		// If the parent directory was not already freshly listed by
+		// incrementalTargets, drop its single-dir cache entry so newly added
+		// works/collections are visible even on non-Getter drivers.
+		parent := stdpath.Dir(t)
+		if !refreshed[parent] && !forgotParent[parent] {
+			forgetDir(parent)
+			forgotParent[parent] = true
 		}
 		// a known work is read again past what the last scan left in the cache
 		forgetListings(t)
@@ -373,14 +382,16 @@ func scanPathIncrementally(ctx context.Context, p string) ([]model.MediaScanJobI
 // incrementalTargets finds what a scan of p reads: the new works directly in
 // p when p is the library (or a collection in it), else the one work p is or
 // is inside. depth gives how far below the library's own works a target is.
-func incrementalTargets(ctx context.Context, sp *model.MediaScanPath, p string) ([]string, map[string]int, error) {
+func incrementalTargets(ctx context.Context, sp *model.MediaScanPath, p string) ([]string, map[string]int, map[string]bool, error) {
 	depth := map[string]int{}
+	refreshed := map[string]bool{}
 	if !sp.PathMerge {
 		// a work per video file: the files below p not yet in the library
 		objs, err := scanList(ctx, p, &fs.ListArgs{NoLog: true, Refresh: true})
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
+		refreshed[p] = true
 		var files, failed []string
 		for _, o := range objs {
 			child := stdpath.Join(p, o.GetName())
@@ -391,35 +402,37 @@ func incrementalTargets(ctx context.Context, sp *model.MediaScanPath, p string) 
 			}
 		}
 		news, err := notInLibrary(files)
-		return news, depth, err
+		return news, depth, refreshed, err
 	}
 	root := utils.FixAndCleanPath(sp.Path)
 	if p == root {
 		news, err := newMembers(ctx, p, false)
-		return news, depth, err
+		refreshed[p] = true
+		return news, depth, refreshed, err
 	}
 	segs := strings.Split(strings.TrimPrefix(p, strings.TrimSuffix(root, "/")+"/"), "/")
 	cur, d := stdpath.Join(root, segs[0]), 0
 	for i := 1; ; i++ {
 		it, err := db.GetVideoItemByPath(cur)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if it != nil && it.VideoType == model.VideoTypeCollection && d < maxCollectionDepth {
 			if i == len(segs) {
 				// p is the collection: the new works in it
 				news, err := newMembers(ctx, cur, true)
+				refreshed[cur] = true
 				for _, n := range news {
 					depth[n] = d + 1
 				}
-				return news, depth, err
+				return news, depth, refreshed, err
 			}
 			cur, d = stdpath.Join(cur, segs[i]), d+1
 			continue
 		}
 		// a work, new or known: p is it or a folder inside it
 		depth[cur] = d
-		return []string{cur}, depth, nil
+		return []string{cur}, depth, refreshed, nil
 	}
 }
 
@@ -448,7 +461,9 @@ func newMembers(ctx context.Context, dir string, collection bool) ([]string, err
 	return notInLibrary(members)
 }
 
-// notInLibrary keeps the paths that have no work (removed works count as none).
+// notInLibrary keeps the paths that have no work yet (removed works count as
+// none), plus unlocked auto-ignored folders so an empty/partial collection
+// folder scanned mid-upload is re-evaluated once its works land.
 func notInLibrary(paths []string) ([]string, error) {
 	var out []string
 	for _, p := range paths {
@@ -456,11 +471,18 @@ func notInLibrary(paths []string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		if it == nil {
+		if it == nil || (it.VideoType == model.VideoTypeIgnore && !it.Locked && it.Source != model.MediaSourceManual) {
 			out = append(out, p)
 		}
 	}
 	return out, nil
+}
+
+// forgetDir drops the cached listing of the single directory p (non-recursive).
+func forgetDir(p string) {
+	if s, actual, err := op.GetStorageAndActualPath(p); err == nil {
+		op.Cache.DeleteDirectory(s, actual)
+	}
 }
 
 // forgetListings drops the cached listings of p and below.

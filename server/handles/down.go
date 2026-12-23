@@ -121,9 +121,17 @@ func proxy(c *gin.Context, link *model.Link, file model.Obj, proxyRange bool) {
 			common.ErrorPage(c, injErr, 500)
 			return
 		}
-		linkCopy := *link
-		linkCopy.URL = newURL
-		link = &linkCopy
+		linkCopy := &model.Link{
+			URL:           newURL,
+			Header:        link.Header,
+			RangeReader:   link.RangeReader,
+			Concurrency:   link.Concurrency,
+			PartSize:      link.PartSize,
+			ContentLength: link.ContentLength,
+			Gate:          link.Gate,
+			Refresher:     link.Refresher,
+		}
+		link = linkCopy
 	}
 	if proxyRange {
 		link = common.ProxyRange(c, link, file.GetSize())

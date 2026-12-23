@@ -34,10 +34,11 @@ func isBlockedProxyAddr(addr netip.Addr) bool {
 		addr.IsUnspecified() {
 		return true
 	}
-	// Block CGNAT 100.64.0.0/10 (includes Alibaba Cloud metadata 100.100.100.200).
+	// Block CGNAT 100.64.0.0/10 (includes Alibaba Cloud metadata 100.100.100.200)
+	// and RFC 1122 "this network" 0.0.0.0/8.
 	if addr.Is4() {
 		b := addr.As4()
-		if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
+		if b[0] == 0 || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) {
 			return true
 		}
 	}
@@ -69,7 +70,7 @@ func newVideoProxyHTTPClient() *http.Client {
 		KeepAlive: 30 * time.Second,
 	}
 	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 nil, // direct SSRF-hardened dial; never tunnel around IP checks or break on local proxy
 		ResponseHeaderTimeout: 15 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
@@ -260,7 +261,7 @@ func VideoProxy(c *gin.Context) {
 
 	resp, err := videoProxyHTTPClient.Do(req)
 	if err != nil {
-		common.ErrorResp(c, err, 502)
+		common.ErrorStrResp(c, "upstream video proxy fetch failed", 502)
 		return
 	}
 	defer resp.Body.Close()

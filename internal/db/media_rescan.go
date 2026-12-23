@@ -66,6 +66,13 @@ func SaveScannedMediaItem(item *model.MediaItem, trusted bool) error {
 	}
 	oldClass, newClass := videoClass(existing.VideoType), videoClass(scan.VideoType)
 	upd := map[string]any{"video_type": scan.VideoType}
+	if existing.VideoType == model.VideoTypeIgnore && scan.VideoType != model.VideoTypeIgnore {
+		upd["hidden"] = false
+		item.Hidden = false
+	} else if scan.VideoType == model.VideoTypeIgnore && existing.VideoType != model.VideoTypeIgnore {
+		upd["hidden"] = true
+		item.Hidden = true
+	}
 	if stale {
 		upd["scraped_at"] = nil
 	}

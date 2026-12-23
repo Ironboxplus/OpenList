@@ -3,7 +3,6 @@ package db
 import (
 	"encoding/json"
 	"fmt"
-	stdpath "path"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -107,10 +106,10 @@ type MediaItemQuery struct {
 	// TitleSource is the media_title_source setting: the order by name follows the
 	// title that is shown (model.TitleSourceFile or TitleSourceScraped).
 	TitleSource string
-	OrderBy    string // "name", "date", "size"
-	OrderDir   string // "asc", "desc"
-	Page       int
-	PageSize   int
+	OrderBy     string // "name", "date", "size"
+	OrderDir    string // "asc", "desc"
+	Page        int
+	PageSize    int
 }
 
 // tableOf 返回模型的真实表名（带 conf.Database.TablePrefix，不能硬编码）
@@ -145,9 +144,16 @@ func mediaItemsWhere(tx *gorm.DB, q MediaItemQuery) *gorm.DB {
 		tx = tx.Where("("+fp+` = ? OR `+fp+` LIKE ? ESCAPE '\')`, strings.TrimSuffix(q.PathPrefix, "/"), escapeLike(prefix)+"%")
 	}
 	if q.TopLevel {
-		if parents := videoFolderPaths(); len(parents) > 0 {
-			tx = tx.Where(mediaItemCol("folder_path")+" NOT IN ?", parents)
+		items := quoteIdent(tableOf(&model.MediaItem{}))
+		fp := mediaItemCol("folder_path")
+		parentPathExpr := "CASE WHEN parent.folder_path = '/' THEN '/' || parent.file_name ELSE parent.folder_path || '/' || parent.file_name END"
+		if db.Dialector != nil && db.Dialector.Name() == "mysql" {
+			parentPathExpr = "CASE WHEN parent.folder_path = '/' THEN CONCAT('/', parent.file_name) ELSE CONCAT(parent.folder_path, '/', parent.file_name) END"
 		}
+		tx = tx.Where(
+			"NOT EXISTS (SELECT 1 FROM "+items+" AS parent WHERE parent.deleted_at IS NULL AND parent.media_type = ? AND parent.is_folder = ? AND parent.hidden = ? AND ("+parentPathExpr+") = "+fp+")",
+			model.MediaTypeVideo, true, false,
+		)
 	}
 	if q.Hidden != nil {
 		tx = tx.Where(mediaItemCol("hidden")+" = ?", *q.Hidden)
@@ -176,20 +182,7 @@ func mediaItemsWhere(tx *gorm.DB, q MediaItemQuery) *gorm.DB {
 	return tx
 }
 
-// videoFolderPaths are the paths of the video works that are folders: what a
-// member of a collection or a show has as its folder_path.
-func videoFolderPaths() []string {
-	var rows []struct{ FolderPath, FileName string }
-	if err := db.Model(&model.MediaItem{}).Select("folder_path", "file_name").
-		Where("media_type = ? AND is_folder = ?", model.MediaTypeVideo, true).Find(&rows).Error; err != nil {
-		return nil
-	}
-	out := make([]string, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, stdpath.Join("/", r.FolderPath, r.FileName))
-	}
-	return out
-}
+// Legacy helper removed: TopLevel filtering is now pushed down via SQL NOT EXISTS.
 
 // mediaItemsOrder 按 q 的排序键排序；id 作为兜底，保证分页稳定
 func mediaItemsOrder(tx *gorm.DB, q MediaItemQuery) *gorm.DB {

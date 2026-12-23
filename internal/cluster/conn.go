@@ -208,6 +208,9 @@ func (c *peerConn) readPump() {
 	}
 	_ = c.ws.SetReadDeadline(time.Now().Add(initialDeadline))
 	c.ws.SetPongHandler(func(appData string) error {
+		if !c.authed.Load() {
+			return errors.New("unauthenticated pong")
+		}
 		if len(appData) == 8 {
 			sent := int64(binary.BigEndian.Uint64([]byte(appData)))
 			if rtt := time.Now().UnixNano() - sent; rtt > 0 {
@@ -224,6 +227,10 @@ func (c *peerConn) readPump() {
 			return
 		}
 		if mt != websocket.BinaryMessage {
+			if !c.authed.Load() {
+				c.close(reasonRejected)
+				return
+			}
 			continue
 		}
 		c.lastRecv.Store(time.Now().UnixNano())

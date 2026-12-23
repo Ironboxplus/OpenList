@@ -694,6 +694,7 @@ func Move(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 		}
 	}
 
+	NotifyWritePath(storage, stdpath.Join(dstDirPath, srcObj.GetName()))
 	if ctx.Value(conf.SkipHookKey) != nil || !needHandleObjsUpdateHook() {
 		return nil
 	}
@@ -764,14 +765,15 @@ func Rename(ctx context.Context, storage driver.Driver, srcPath, dstName string)
 		}
 	}
 
+	dstDirPath := stdpath.Dir(srcPath)
+	NotifyWritePath(storage, stdpath.Join(dstDirPath, dstName))
 	if ctx.Value(conf.SkipHookKey) != nil || !needHandleObjsUpdateHook() {
 		return nil
 	}
-	dstDirPath := stdpath.Dir(srcPath)
 	if !srcObj.IsDir() {
 		go objsUpdateHook(context.WithoutCancel(ctx), storage, dstDirPath, false)
 	} else {
-		go objsUpdateHook(context.WithoutCancel(ctx), storage, stdpath.Join(dstDirPath, srcObj.GetName()), true)
+		go objsUpdateHook(context.WithoutCancel(ctx), storage, stdpath.Join(dstDirPath, dstName), true)
 	}
 	return nil
 }
@@ -830,6 +832,7 @@ func Copy(ctx context.Context, storage driver.Driver, srcPath, dstDirPath string
 		}
 	}
 
+	NotifyWritePath(storage, stdpath.Join(dstDirPath, srcObj.GetName()))
 	if ctx.Value(conf.SkipHookKey) != nil || !needHandleObjsUpdateHook() {
 		return nil
 	}
@@ -1001,6 +1004,7 @@ func PutInDir(ctx context.Context, storage driver.Driver, parentDir model.Obj, d
 			}
 		}
 
+		NotifyWritePath(storage, dstPath)
 		if ctx.Value(conf.SkipHookKey) == nil && needHandleObjsUpdateHook() {
 			go objsUpdateHook(context.WithoutCancel(ctx), storage, dstDirPath, false)
 		}
@@ -1060,6 +1064,7 @@ func PutURL(ctx context.Context, storage driver.Driver, dstDirPath, dstName, url
 				go objsUpdateHook(context.WithoutCancel(ctx), storage, dstDirPath, false)
 			}
 		}
+		NotifyWritePath(storage, dstPath)
 	}
 	log.Debugf("put url [%s](%s) done", dstName, url)
 	return errors.WithStack(err)

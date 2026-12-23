@@ -166,10 +166,17 @@ func (d *Open115) Init(ctx context.Context) error {
 	return nil
 }
 
+func (d *Open115) currentAccessToken() string {
+	d.tokenMu.Lock()
+	tok := d.Addition.AccessToken
+	d.tokenMu.Unlock()
+	return tok
+}
+
 // handleAccessTokenInvalid reacts to a rejected credential chain.
 func (d *Open115) handleAccessTokenInvalid(accessToken string) {
 	st := d.GetStorage()
-	if st == nil || d.Addition.AccessToken != accessToken {
+	if st == nil || d.currentAccessToken() != accessToken {
 		return
 	}
 	if d.policySkipped(accessToken) {
@@ -765,6 +772,9 @@ func (d *Open115) upload(ctx context.Context, dstDir model.Obj, file model.FileS
 		end, err := strconv.ParseInt(signCheck[1], 10, 64)
 		if err != nil {
 			return "", err
+		}
+		if start < 0 || end < start {
+			return "", fmt.Errorf("invalid 115 sign_check bounds %d-%d", start, end)
 		}
 		signReader, err := file.RangeRead(http_range.Range{Start: start, Length: end - start + 1})
 		if err != nil {
