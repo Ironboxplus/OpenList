@@ -1,12 +1,20 @@
 package _115_open
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	sdk "github.com/OpenListTeam/115-sdk-go"
+	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
 )
 
 // driver.Get's only job after Fix 4 is "is this a folder, and if so what's
@@ -84,5 +92,87 @@ func TestFromFolderInfo_FolderReturnsObj(t *testing.T) {
 	}
 	if obj == nil || !obj.IsDir() || obj.GetID() != "1234" {
 		t.Fatalf("obj = %+v, want non-nil folder with ID 1234", obj)
+	}
+}
+
+// Deleting several files from a cold 115 folder whose file paths return
+// ErrDataEmpty from GetFolderInfoByPath must populate op.Cache.dirCache on the
+// first lookup and list the folder once, not once per file.
+func TestOpen115OpRemoveMultipleFilesInColdDirListsOnce(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		listCalls atomic.Int32
+		files     = []sdk.GetFilesResp_File{
+			{Fid: "fid-0", Pid: "log-dir", Fn: "f0.gz", Fc: "1", FS: 100},
+			{Fid: "fid-1", Pid: "log-dir", Fn: "f1.gz", Fc: "1", FS: 100},
+			{Fid: "fid-2", Pid: "log-dir", Fn: "f2.gz", Fc: "1", FS: 100},
+			{Fid: "fid-3", Pid: "log-dir", Fn: "f3.gz", Fc: "1", FS: 100},
+			{Fid: "fid-4", Pid: "log-dir", Fn: "f4.gz", Fc: "1", FS: 100},
+		}
+	)
+	d, _ := newTestOpen115(t, "trash", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open/folder/get_info":
+			switch r.FormValue("path") {
+			case "/log":
+				writeSDKSuccess(t, w, map[string]any{
+					"file_id":       "log-dir",
+					"file_name":     "log",
+					"file_category": "0",
+				})
+			default:
+				// 115 returns an empty array for file paths and missing paths.
+				writeSDKSuccess(t, w, []any{})
+			}
+		case "/open/ufile/files":
+			listCalls.Add(1)
+			mu.Lock()
+			snapshot := append([]sdk.GetFilesResp_File(nil), files...)
+			mu.Unlock()
+			writeSDKResponse(t, w, map[string]any{
+				"state": true,
+				"count": len(snapshot),
+				"data":  snapshot,
+			})
+		case "/open/ufile/delete":
+			ids := strings.Split(r.FormValue("file_ids"), ",")
+			mu.Lock()
+			files = slices.DeleteFunc(files, func(f sdk.GetFilesResp_File) bool {
+				return slices.Contains(ids, f.Fid)
+			})
+			mu.Unlock()
+			writeSDKSuccess(t, w, []string{})
+		default:
+			t.Fatalf("unexpected 115 API path: %s", r.URL.Path)
+		}
+	})
+	d.PageSize = 200
+	d.parentPath = ""
+	d.Storage.ID = 9102
+	d.Storage.MountPath = "/115-cold-rm-test"
+	d.Storage.CacheExpiration = 30
+	d.Storage.SetStatus(op.WORK)
+	t.Cleanup(func() { op.Cache.DeleteDirectoryTree(d, "/") })
+
+	ctx := context.WithValue(context.Background(), conf.SkipHookKey, struct{}{})
+	for i := 0; i < 5; i++ {
+		if err := op.Remove(ctx, d, fmt.Sprintf("/log/f%d.gz", i)); err != nil {
+			t.Fatalf("op.Remove f%d.gz: %v", i, err)
+		}
+	}
+	if got := listCalls.Load(); got != 1 {
+		t.Fatalf("deleting 5 files in one cold folder listed the folder %d times, want 1", got)
+	}
+	if _, err := op.Get(ctx, d, "/log/f0.gz"); !errs.IsObjectNotFound(err) {
+		t.Fatalf("op.Get removed file = %v, want ObjectNotFound", err)
+	}
+	if got := listCalls.Load(); got != 1 {
+		t.Fatalf("lookup of removed file in cached folder listed the folder %d times, want 1", got)
+	}
+	mu.Lock()
+	left := len(files)
+	mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d files still left on 115 after removing all 5", left)
 	}
 }

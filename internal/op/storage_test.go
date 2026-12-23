@@ -1,12 +1,16 @@
 package op_test
 
 import (
-	"fmt"
 	"context"
+	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/db"
+	"github.com/OpenListTeam/OpenList/v4/internal/driver"
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
@@ -131,5 +135,125 @@ func TestStorageInMapHasFinalStatus(t *testing.T) {
 			t.Fatalf("found %s in the map with status %q", mount, got)
 		default:
 		}
+	}
+}
+
+type blockingDropDriver struct {
+	model.Storage
+	addition struct{}
+}
+
+var (
+	blockingDropOnce    sync.Once
+	blockingDropMu      sync.Mutex
+	blockingDropEntered chan struct{}
+	blockingDropRelease chan struct{}
+)
+
+func (d *blockingDropDriver) Config() driver.Config {
+	return driver.Config{Name: "BlockingDropTest", CheckStatus: true, DefaultRoot: "/"}
+}
+func (d *blockingDropDriver) GetAddition() driver.Additional { return &d.addition }
+func (d *blockingDropDriver) Init(context.Context) error     { return nil }
+func (d *blockingDropDriver) Drop(context.Context) error {
+	blockingDropMu.Lock()
+	entered, release := blockingDropEntered, blockingDropRelease
+	blockingDropMu.Unlock()
+	if entered != nil {
+		select {
+		case <-entered:
+		default:
+			close(entered)
+		}
+	}
+	if release != nil {
+		<-release
+	}
+	return nil
+}
+func (d *blockingDropDriver) List(context.Context, model.Obj, model.ListArgs) ([]model.Obj, error) {
+	return nil, nil
+}
+func (d *blockingDropDriver) Link(context.Context, model.Obj, model.LinkArgs) (*model.Link, error) {
+	return nil, errs.NotSupport
+}
+
+// While UpdateStorage is blocked inside Drop (for example closing a cfs volume),
+// neither the database row nor the in-memory driver may keep reporting "work".
+func TestUpdateStorageDoesNotReportWorkWhileDropping(t *testing.T) {
+	blockingDropOnce.Do(func() {
+		op.RegisterDriver(func() driver.Driver { return &blockingDropDriver{} })
+	})
+	ctx := context.Background()
+	mount := "/blocking-drop-test"
+	id, err := op.CreateStorage(ctx, model.Storage{
+		Driver:    "BlockingDropTest",
+		MountPath: mount,
+		Addition:  "{}",
+	})
+	if err != nil {
+		t.Fatalf("CreateStorage: %v", err)
+	}
+	t.Cleanup(func() {
+		blockingDropMu.Lock()
+		blockingDropEntered = nil
+		blockingDropRelease = nil
+		blockingDropMu.Unlock()
+		_ = op.DeleteStorageById(ctx, id)
+	})
+
+	row, err := db.GetStorageById(id)
+	if err != nil {
+		t.Fatalf("GetStorageById: %v", err)
+	}
+	if row.Status != op.WORK {
+		t.Fatalf("initial status = %q, want %q", row.Status, op.WORK)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	blockingDropMu.Lock()
+	blockingDropEntered = entered
+	blockingDropRelease = release
+	blockingDropMu.Unlock()
+
+	updated := *row
+	updated.Remark = "updated-while-dropping"
+	done := make(chan error, 1)
+	go func() {
+		done <- op.UpdateStorage(ctx, updated)
+	}()
+
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("UpdateStorage never entered Drop")
+	}
+
+	midRow, err := db.GetStorageById(id)
+	if err != nil {
+		t.Fatalf("GetStorageById during Drop: %v", err)
+	}
+	if midRow.Status == op.WORK {
+		close(release)
+		<-done
+		t.Fatalf("db status remained %q while UpdateStorage was blocked in Drop", midRow.Status)
+	}
+	if st, err := op.GetStorageByMountPath(mount); err == nil && st.GetStorage().Status == op.WORK {
+		close(release)
+		<-done
+		t.Fatalf("in-memory storage status remained %q while UpdateStorage was blocked in Drop", st.GetStorage().Status)
+	}
+
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("UpdateStorage failed: %v", err)
+	}
+	afterRow, err := db.GetStorageById(id)
+	if err != nil {
+		t.Fatalf("GetStorageById after UpdateStorage: %v", err)
+	}
+	if afterRow.Status != op.WORK {
+		t.Fatalf("db status after UpdateStorage = %q, want %q", afterRow.Status, op.WORK)
 	}
 }
