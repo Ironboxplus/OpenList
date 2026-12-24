@@ -5,7 +5,7 @@ go 1.27
 require (
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.23.1
 	github.com/Azure/azure-sdk-for-go/sdk/storage/azblob v1.8.1
-	github.com/Ironboxplus/cfs v0.0.0-20261223151032-20727ec39602
+	github.com/Ironboxplus/cfs v0.0.0-20261224100243-f750b23313c9
 	github.com/KarpelesLab/reflink v1.0.2
 	github.com/KirCute/zip v1.0.1
 	github.com/OpenListTeam/115-sdk-go v0.2.6

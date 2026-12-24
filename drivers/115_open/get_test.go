@@ -176,3 +176,70 @@ func TestOpen115OpRemoveMultipleFilesInColdDirListsOnce(t *testing.T) {
 		t.Fatalf("%d files still left on 115 after removing all 5", left)
 	}
 }
+
+func TestOpen115GetFileSkipsFolderOnlyGetter(t *testing.T) {
+	var (
+		mu              sync.Mutex
+		folderInfoPaths []string
+		listCalls       atomic.Int32
+	)
+	d, _ := newTestOpen115(t, "trash", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open/folder/get_info":
+			p := r.FormValue("path")
+			mu.Lock()
+			folderInfoPaths = append(folderInfoPaths, p)
+			mu.Unlock()
+			if p == "/movies" {
+				writeSDKSuccess(t, w, map[string]any{
+					"file_id":       "movies-dir",
+					"file_name":     "movies",
+					"file_category": "0",
+				})
+				return
+			}
+			writeSDKSuccess(t, w, []any{})
+		case "/open/ufile/files":
+			listCalls.Add(1)
+			writeSDKResponse(t, w, map[string]any{
+				"state": true,
+				"count": 1,
+				"data": []sdk.GetFilesResp_File{
+					{Fid: "fid-a", Pid: "movies-dir", Fn: "a.mkv", Fc: "1", FS: 1024},
+				},
+			})
+		default:
+			t.Fatalf("unexpected 115 API path: %s", r.URL.Path)
+		}
+	})
+	d.PageSize = 200
+	d.parentPath = ""
+	d.Storage.ID = 9103
+	d.Storage.MountPath = "/115-getfile-test"
+	d.Storage.CacheExpiration = 30
+	d.Storage.SetStatus(op.WORK)
+	t.Cleanup(func() { op.Cache.DeleteDirectoryTree(d, "/") })
+
+	ctx := context.WithValue(context.Background(), conf.SkipHookKey, struct{}{})
+	if _, err := op.GetFile(ctx, d, "/movies/missing.mkv"); !errs.IsObjectNotFound(err) {
+		t.Fatalf("op.GetFile(missing) = %v, want ObjectNotFound", err)
+	}
+	obj, err := op.GetFile(ctx, d, "/movies/a.mkv")
+	if err != nil || obj.GetID() != "fid-a" {
+		t.Fatalf("op.GetFile(a.mkv) = %+v, %v; want fid-a", obj, err)
+	}
+	// Second missing lookup in the now-cached folder must make zero remote calls.
+	if _, err := op.GetFile(ctx, d, "/movies/other-missing.mkv"); !errs.IsObjectNotFound(err) {
+		t.Fatalf("op.GetFile(other-missing) = %v, want ObjectNotFound", err)
+	}
+	if got := listCalls.Load(); got != 1 {
+		t.Fatalf("listCalls = %d, want 1", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, p := range folderInfoPaths {
+		if strings.HasSuffix(p, ".mkv") {
+			t.Fatalf("op.GetFile called folder-only GetFolderInfoByPath on file path %q (all=%v)", p, folderInfoPaths)
+		}
+	}
+}

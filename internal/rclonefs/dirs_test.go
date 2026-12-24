@@ -299,6 +299,38 @@ func TestNotFoundAfterAPutDoesNotBuryTheDir(t *testing.T) {
 	}
 }
 
+func TestListRemembersSubdirsAndUsesListIn(t *testing.T) {
+	ctx := noHookCtx(t)
+	d := mountFake(t, "/listmem")
+	d.CloudLike = true
+	d.AddDir("/root/sub/deep")
+	d.AddFile("/root/sub/deep/f.txt", "hello")
+	olFs, err := rclonefs.NewFs(ctx, "/listmem/root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.ResetCounts()
+
+	if _, err := olFs.List(ctx, ""); err != nil {
+		t.Fatalf("list root: %v", err)
+	}
+	if _, err := olFs.List(ctx, "sub"); err != nil {
+		t.Fatalf("list sub: %v", err)
+	}
+	if _, err := olFs.List(ctx, "sub/deep"); err != nil {
+		t.Fatalf("list sub/deep: %v", err)
+	}
+	// Repeating List on an already-remembered dir must not issue another Get.
+	if _, err := olFs.List(ctx, "sub/deep"); err != nil {
+		t.Fatalf("list sub/deep again: %v", err)
+	}
+	// Only the initial root lookup may invoke Getter; sub and sub/deep were
+	// remembered directly from parent listings and listed via op.ListIn.
+	if g := d.Gets.Load(); g > 1 {
+		t.Fatalf("Getter called %d times across 4 nested List calls, want <= 1", g)
+	}
+}
+
 // On a drive whose IDs are paths, a directory someone else made again where
 // this Fs removed one has the removed one's ID. It is still taken as it is
 // found, not looked for again for every file.

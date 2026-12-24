@@ -101,29 +101,57 @@ func isNotFound(err error) bool {
 
 func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 	full := f.fullPath(dir)
-	// A directory this Fs already resolved needn't be looked up again: the
-	// listing below fails by itself if it has since vanished. Listing the
-	// same directory twice in a job (a pre-scan, then the transfer) then
-	// costs one lookup, not two.
-	if _, known := f.dirs.Load(utils.FixAndCleanPath(full)); dir != "" && !known {
-		obj, err := olfs.Get(ctx, full, &olfs.GetArgs{NoLog: true})
-		if err != nil {
-			if isNotFound(err) {
-				return nil, fs.ErrorDirNotFound
-			}
-			return nil, err
+	key := utils.FixAndCleanPath(full)
+	var (
+		storage   driver.Driver
+		actualDir string
+		objs      []model.Obj
+		err       error
+	)
+	if full != "/" {
+		if st, act, serr := op.GetStorageAndActualPath(full); serr == nil {
+			storage, actualDir = st, act
 		}
-		if !obj.IsDir() {
-			return nil, fs.ErrorIsFile
-		}
-		f.rememberDir(full, obj)
 	}
-	// Fresh from the drive, as every rclone backend lists (caching is the VFS
-	// layer's business, above the Fs): op's dir cache lives for the storage's
-	// cache expiration and doesn't see what other processes wrote meanwhile, so
-	// a cfs volume over this Fs would miss another node's new lease files and
-	// log segments.
-	objs, err := olfs.List(ctx, full, &olfs.ListArgs{NoLog: true, Refresh: true})
+	if storage != nil {
+		// A directory this Fs already resolved is listed directly via op.ListIn
+		// without an extra op.GetUnwrap / driver.Get round-trip.
+		v, known := f.dirs.Load(key)
+		wasKnown := known
+		if !known {
+			obj, gerr := olfs.Get(ctx, full, &olfs.GetArgs{NoLog: true})
+			if gerr != nil {
+				if isNotFound(gerr) {
+					return nil, fs.ErrorDirNotFound
+				}
+				return nil, gerr
+			}
+			if !obj.IsDir() {
+				return nil, fs.ErrorIsFile
+			}
+			f.rememberDir(full, obj)
+			v = obj
+		}
+		// Fresh from the drive, as every rclone backend lists (caching is the VFS
+		// layer's business, above the Fs): op's dir cache lives for the storage's
+		// cache expiration and doesn't see what other processes wrote meanwhile, so
+		// a cfs volume over this Fs would miss another node's new lease files and
+		// log segments.
+		objs, err = op.ListIn(ctx, storage, model.UnwrapObjName(v.(model.Obj)), actualDir, model.ListArgs{Refresh: true})
+		if err != nil && isNotFound(err) {
+			f.forgetDir(full)
+			if wasKnown {
+				// The directory may have been removed and recreated externally
+				// with a new ID; resolve once afresh before reporting not found.
+				if obj, gerr := olfs.Get(ctx, full, &olfs.GetArgs{NoLog: true}); gerr == nil && obj.IsDir() {
+					f.rememberDir(full, obj)
+					objs, err = op.ListIn(ctx, storage, model.UnwrapObjName(obj), actualDir, model.ListArgs{Refresh: true})
+				}
+			}
+		}
+	} else {
+		objs, err = olfs.List(ctx, full, &olfs.ListArgs{NoLog: true, Refresh: true})
+	}
 	if err != nil {
 		if isNotFound(err) {
 			// Removed behind this Fs's back: nothing may be put in it now.
@@ -136,6 +164,12 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 	for _, obj := range objs {
 		remote := stdpath.Join(dir, obj.GetName())
 		if obj.IsDir() {
+			if storage != nil {
+				childFull := stdpath.Join(full, obj.GetName())
+				if !f.isGone(childFull, obj) {
+					f.rememberDir(childFull, model.UnwrapObjName(obj))
+				}
+			}
 			entries = append(entries, fs.NewDir(remote, obj.ModTime()))
 			continue
 		}
@@ -145,7 +179,16 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 }
 
 func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
-	obj, err := olfs.Get(ctx, f.fullPath(remote), &olfs.GetArgs{NoLog: true})
+	full := f.fullPath(remote)
+	var (
+		obj model.Obj
+		err error
+	)
+	if storage, actualPath, serr := op.GetStorageAndActualPath(full); serr == nil {
+		obj, err = op.GetFile(ctx, storage, actualPath)
+	} else {
+		obj, err = olfs.Get(ctx, full, &olfs.GetArgs{NoLog: true})
+	}
 	if err != nil {
 		if isNotFound(err) {
 			return nil, fs.ErrorObjectNotFound

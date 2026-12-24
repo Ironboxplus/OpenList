@@ -655,12 +655,13 @@ func (d *Open115) upload(ctx context.Context, dstDir model.Obj, file model.FileS
 	// 检查是否是可重复读取的流
 	_, isSeekable := file.(*stream.SeekableStream)
 
-	// 如果有预计算的 hash，先尝试秒传
+	// 如果有预计算的 hash，先尝试秒传并保留返回的 UploadInitResp（避免未秒传时重复调一次相同的 UploadInit）
+	var resp *sdk.UploadInitResp
 	if len(sha1) == utils.SHA1.Width && len(sha1128k) == utils.SHA1_128K.Width {
 		if err := d.waitAPI(ctx, "UploadInit"); err != nil {
 			return "", err
 		}
-		resp, err := d.client.UploadInit(ctx, &sdk.UploadInitReq{
+		resp, err = d.client.UploadInit(ctx, &sdk.UploadInitReq{
 			FileName: file.GetName(),
 			FileSize: file.GetSize(),
 			Target:   dstDir.GetID(),
@@ -674,7 +675,7 @@ func (d *Open115) upload(ctx context.Context, dstDir model.Obj, file model.FileS
 			up(100)
 			return resp.FileID, nil
 		}
-		// 秒传失败，继续后续流程
+		// 秒传未命中（Status==1 需走 OSS 或 Status==6/7/8 需二步校验）：复用 resp，继续准备流
 	}
 
 	if isSeekable {
@@ -741,23 +742,25 @@ func (d *Open115) upload(ctx context.Context, dstDir model.Obj, file model.FileS
 		}
 	}
 
-	// 1. Init（SeekableStream 或已缓存的 FileStream）
-	if err := d.waitAPI(ctx, "UploadInit"); err != nil {
-		return "", err
-	}
-	resp, err := d.client.UploadInit(ctx, &sdk.UploadInitReq{
-		FileName: file.GetName(),
-		FileSize: file.GetSize(),
-		Target:   dstDir.GetID(),
-		FileID:   strings.ToUpper(sha1),
-		PreID:    strings.ToUpper(sha1128k),
-	})
-	if err != nil {
-		return "", err
-	}
-	if resp.Status == 2 {
-		up(100)
-		return resp.FileID, nil
+	// 1. Init（仅在上方未发过预计算 hash 的 UploadInit 时调用，避免重复消耗 115 API 配额）
+	if resp == nil {
+		if err := d.waitAPI(ctx, "UploadInit"); err != nil {
+			return "", err
+		}
+		resp, err = d.client.UploadInit(ctx, &sdk.UploadInitReq{
+			FileName: file.GetName(),
+			FileSize: file.GetSize(),
+			Target:   dstDir.GetID(),
+			FileID:   strings.ToUpper(sha1),
+			PreID:    strings.ToUpper(sha1128k),
+		})
+		if err != nil {
+			return "", err
+		}
+		if resp.Status == 2 {
+			up(100)
+			return resp.FileID, nil
+		}
 	}
 	// 2. two way verify
 	if utils.SliceContains([]int{6, 7, 8}, resp.Status) {

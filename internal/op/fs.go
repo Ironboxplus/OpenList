@@ -245,8 +245,28 @@ func listIn(ctx context.Context, storage driver.Driver, path string, known model
 	return objs, nil
 }
 
+// folderOnlyGetter is implemented by drivers whose driver.Get only resolves
+// folders (e.g. 115_open's GetFolderInfoByPath) and always defers file paths
+// with errs.NotImplement. Callers known to look up files use GetFile to skip
+// that guaranteed-wasted API call.
+type folderOnlyGetter interface {
+	FolderOnlyGet() bool
+}
+
 // Get object from list of files
 func Get(ctx context.Context, storage driver.Driver, path string, excludeTempObj ...bool) (model.Obj, error) {
+	return getObj(ctx, storage, path, utils.IsBool(excludeTempObj...), false)
+}
+
+// GetFile looks up a file object at path. Like Get, it checks dirCache first
+// and falls back to listing the parent directory, but it skips driver.Getter
+// on drivers that declare FolderOnlyGet() so missing or cold file lookups do
+// not spend a folder-only API call before listing.
+func GetFile(ctx context.Context, storage driver.Driver, path string, excludeTempObj ...bool) (model.Obj, error) {
+	return getObj(ctx, storage, path, utils.IsBool(excludeTempObj...), true)
+}
+
+func getObj(ctx context.Context, storage driver.Driver, path string, excludeTemp, fileOnly bool) (model.Obj, error) {
 	if storage.Config().CheckStatus && StorageStatus(storage) != WORK {
 		return nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", StorageStatus(storage))
 	}
@@ -289,7 +309,6 @@ func Get(ctx context.Context, storage driver.Driver, path string, excludeTempObj
 	dir, name := stdpath.Split(path)
 	dirCache, dirCacheExists := Cache.dirCache.Get(Key(storage, dir))
 	refreshList := false
-	excludeTemp := utils.IsBool(excludeTempObj...)
 	if dirCacheExists {
 		files := dirCache.GetSortedObjects(storage)
 		for _, f := range files {
@@ -305,12 +324,20 @@ func Get(ctx context.Context, storage driver.Driver, path string, excludeTempObj
 
 	// get the obj directly without list so that we can reduce the io.
 	if g, ok := storage.(driver.Getter); ok {
-		obj, err := g.Get(ctx, path)
-		if err == nil {
-			return obj, nil
+		skipGetter := false
+		if fileOnly {
+			if fg, ok := storage.(folderOnlyGetter); ok && fg.FolderOnlyGet() {
+				skipGetter = true
+			}
 		}
-		if !errs.IsNotImplementError(err) && !errs.IsNotSupportError(err) {
-			return nil, errors.WithMessage(err, "failed to get obj")
+		if !skipGetter {
+			obj, err := g.Get(ctx, path)
+			if err == nil {
+				return obj, nil
+			}
+			if !errs.IsNotImplementError(err) && !errs.IsNotSupportError(err) {
+				return nil, errors.WithMessage(err, "failed to get obj")
+			}
 		}
 	}
 

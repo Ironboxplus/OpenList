@@ -1152,11 +1152,12 @@ func TestPutRateLimitsEverySDKCall(t *testing.T) {
 	}
 
 	reqs := requests()
-	// Expect: pre-hash UploadInit + main UploadInit + sign-check UploadInit = 3 calls
-	if len(reqs) < 3 {
-		t.Fatalf("expected at least 3 requests, got %d", len(reqs))
+	// Expect: pre-hash UploadInit (status=7) + sign-check UploadInit (status=2) = 2 calls
+	// (no duplicate unverified UploadInit in between).
+	if len(reqs) != 2 {
+		t.Fatalf("expected exactly 2 UploadInit requests, got %d", len(reqs))
 	}
-	assertRequestPaths(t, reqs, "/open/upload/init", "/open/upload/init", "/open/upload/init")
+	assertRequestPaths(t, reqs, "/open/upload/init", "/open/upload/init")
 
 	// With 2 SDK calls each preceded by WaitLimit(10/s), minimum elapsed is ~100ms.
 	// Without WaitLimit, both calls fire instantly (<10ms).

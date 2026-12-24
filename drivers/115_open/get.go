@@ -8,6 +8,11 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 )
 
+// FolderOnlyGet marks Open115.Get as folder-only (see fromFolderInfo), so
+// file-only lookups such as op.GetFile can skip GetFolderInfoByPath and go
+// directly to the cached parent listing without wasting a 115 API call.
+func (*Open115) FolderOnlyGet() bool { return true }
+
 // isObjectNotFound reports whether err means the 115 API could not find the
 // requested path, so driver.Get can return errs.NotImplement and let op.Get
 // resolve via its cached list-based path instead of surfacing a raw SDK error. The SDK
