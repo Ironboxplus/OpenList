@@ -9,7 +9,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/server/common"
 	"github.com/pkg/errors"
 	log "github.com/sirupsen/logrus"
-	"path"
+	stdpath "path"
 )
 
 // List files
@@ -24,11 +24,23 @@ func list(ctx context.Context, path string, args *ListArgs) ([]model.Obj, error)
 
 	var _objs []model.Obj
 	if storage != nil {
-		_objs, err = op.List(ctx, storage, actualPath, model.ListArgs{
+		if args.StorageID != nil {
+			*args.StorageID = storage.GetStorage().ID
+		}
+		listArgs := model.ListArgs{
 			ReqPath:            path,
 			Refresh:            args.Refresh,
 			WithStorageDetails: args.WithStorageDetails,
-		})
+		}
+		if args.KnownDir != nil && !model.ObjHasMask(args.KnownDir, model.Virtual) &&
+			args.KnownStorageID != 0 && args.KnownStorageID == storage.GetStorage().ID {
+			_objs, err = op.ListIn(ctx, storage, model.UnwrapObjName(args.KnownDir), actualPath, listArgs)
+			if err != nil && errs.IsObjectNotFound(err) && actualPath != "/" {
+				op.Cache.DeleteDirectory(storage, stdpath.Dir(actualPath))
+			}
+		} else {
+			_objs, err = op.List(ctx, storage, actualPath, listArgs)
+		}
 		if err != nil {
 			if !args.NoLog {
 				log.Errorf("fs/list: %+v", err)
@@ -52,7 +64,7 @@ func filterReadableObjs(objs []model.Obj, user *model.User, reqPath string, pare
 	var result []model.Obj
 	for _, obj := range objs {
 		var meta *model.Meta
-		objPath := path.Join(reqPath, obj.GetName())
+		objPath := stdpath.Join(reqPath, obj.GetName())
 		if obj.IsDir() {
 			var err error
 			meta, err = op.GetNearestMeta(objPath)

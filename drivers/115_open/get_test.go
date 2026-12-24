@@ -14,6 +14,7 @@ import (
 	sdk "github.com/OpenListTeam/115-sdk-go"
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
+	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 )
 
@@ -241,5 +242,27 @@ func TestOpen115GetFileSkipsFolderOnlyGetter(t *testing.T) {
 		if strings.HasSuffix(p, ".mkv") {
 			t.Fatalf("op.GetFile called folder-only GetFolderInfoByPath on file path %q (all=%v)", p, folderInfoPaths)
 		}
+	}
+}
+
+func TestListMapsSDKObjectNotFound(t *testing.T) {
+	d := newTestDriver(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/open/ufile/files" {
+			t.Fatalf("unexpected 115 API path: %s", r.URL.Path)
+		}
+		writeSDKError(t, w, 430004, "not found")
+	})
+	d.PageSize = 200
+	d.Storage.ID = 9104
+	d.Storage.MountPath = "/115-list-notfound-test"
+	d.Storage.SetStatus(op.WORK)
+
+	ctx := context.WithValue(context.Background(), conf.SkipHookKey, struct{}{})
+	_, err := op.ListIn(ctx, d, &Obj{Fid: "gone-cid", Fn: "gone", Fc: "0"}, "/gone", model.ListArgs{Refresh: true})
+	if !errs.IsObjectNotFound(err) {
+		t.Fatalf("op.ListIn error = %v, want errs.IsObjectNotFound == true", err)
+	}
+	if !errors.Is(err, sdk.ErrObjectNotFound) {
+		t.Fatalf("op.ListIn error = %v, want errors.Is(err, sdk.ErrObjectNotFound) == true", err)
 	}
 }

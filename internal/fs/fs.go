@@ -22,6 +22,14 @@ type ListArgs struct {
 	Refresh            bool
 	NoLog              bool
 	WithStorageDetails bool
+	// KnownDir, when non-nil and non-virtual and owned by the resolved storage
+	// (matching KnownStorageID), lets op.ListIn reuse the directory object
+	// without an extra op.GetUnwrap / driver.Get round-trip.
+	KnownDir       model.Obj
+	KnownStorageID uint
+	// StorageID, if non-nil, is populated with the ID of the storage that
+	// actually served the listing (0 if only virtual entries were returned).
+	StorageID *uint
 }
 
 func List(ctx context.Context, path string, args *ListArgs) ([]model.Obj, error) {

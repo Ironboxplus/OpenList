@@ -3,6 +3,7 @@ package _115_open
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/OpenListTeam/OpenList/v4/internal/lane"
 	"net/http"
@@ -273,6 +274,9 @@ func (d *Open115) List(ctx context.Context, dir model.Obj, args model.ListArgs) 
 
 		if err != nil {
 			log.Errorf("[115] GetFiles page %d failed after %v: %v", pageCount, pageDuration, err)
+			if errors.Is(err, sdk.ErrObjectNotFound) {
+				return nil, fmt.Errorf("%w: %w", errs.ObjectNotFound, err)
+			}
 			return nil, err
 		}
 		res = append(res, utils.MustSliceConvert(resp.Data, func(src sdk.GetFilesResp_File) model.Obj {
@@ -655,9 +659,9 @@ func (d *Open115) upload(ctx context.Context, dstDir model.Obj, file model.FileS
 	// 检查是否是可重复读取的流
 	_, isSeekable := file.(*stream.SeekableStream)
 
-	// 如果有预计算的 hash，先尝试秒传并保留返回的 UploadInitResp（避免未秒传时重复调一次相同的 UploadInit）
+	// 如果有预计算的 hash（且文件大小已知），先尝试秒传并保留返回的 UploadInitResp（避免未秒传时重复调一次相同的 UploadInit）
 	var resp *sdk.UploadInitResp
-	if len(sha1) == utils.SHA1.Width && len(sha1128k) == utils.SHA1_128K.Width {
+	if file.GetSize() >= 0 && len(sha1) == utils.SHA1.Width && len(sha1128k) == utils.SHA1_128K.Width {
 		if err := d.waitAPI(ctx, "UploadInit"); err != nil {
 			return "", err
 		}

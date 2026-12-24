@@ -331,6 +331,36 @@ func TestListRemembersSubdirsAndUsesListIn(t *testing.T) {
 	}
 }
 
+func TestListMountPointRootAndSubdir(t *testing.T) {
+	ctx := noHookCtx(t)
+	d := mountFake(t, "/mntroot")
+	d.CloudLike = true
+	d.AddDir("/sub")
+	d.AddFile("/sub/a.txt", "a")
+	olFs, err := rclonefs.NewFs(ctx, "/mntroot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.ResetCounts()
+	ents, err := olFs.List(ctx, "")
+	if err != nil {
+		t.Fatalf("List mount root: %v", err)
+	}
+	if len(ents) != 1 || ents[0].Remote() != "sub" {
+		t.Fatalf("mount root entries = %v, want [sub]", ents)
+	}
+	subEnts, err := olFs.List(ctx, "sub")
+	if err != nil {
+		t.Fatalf("List subdir: %v", err)
+	}
+	if len(subEnts) != 1 || subEnts[0].Remote() != "sub/a.txt" {
+		t.Fatalf("sub entries = %v, want [sub/a.txt]", subEnts)
+	}
+	if g := d.Gets.Load(); g != 0 {
+		t.Fatalf("Getter called %d times for mount root + remembered subdir, want 0", g)
+	}
+}
+
 // On a drive whose IDs are paths, a directory someone else made again where
 // this Fs removed one has the removed one's ID. It is still taken as it is
 // found, not looked for again for every file.

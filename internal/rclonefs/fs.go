@@ -27,6 +27,11 @@ import (
 	"github.com/rclone/rclone/fs/hash"
 )
 
+type rememberedDir struct {
+	obj       model.Obj
+	storageID uint
+}
+
 // Fs is an OpenList mount path seen as an rclone remote.
 type Fs struct {
 	root     string
@@ -36,7 +41,7 @@ type Fs struct {
 	// cache which expires mid-job, and unlike op.Get which, on drivers with a
 	// Getter, never caches the directory at all. Without it every uploaded
 	// file costs two or three directory lookups on top of the upload.
-	dirs  sync.Map
+	dirs  sync.Map // full path -> rememberedDir
 	dirMu sync.Mutex
 	// gone maps the full path of a directory this Fs removed or moved away to
 	// the ID it had there, so that a listing which still shows it (a drive
@@ -102,55 +107,26 @@ func isNotFound(err error) bool {
 func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 	full := f.fullPath(dir)
 	key := utils.FixAndCleanPath(full)
-	var (
-		storage   driver.Driver
-		actualDir string
-		objs      []model.Obj
-		err       error
-	)
-	if full != "/" {
-		if st, act, serr := op.GetStorageAndActualPath(full); serr == nil {
-			storage, actualDir = st, act
-		}
+	var storageID uint
+	listArgs := &olfs.ListArgs{NoLog: true, Refresh: true, StorageID: &storageID}
+	wasKnown := false
+	if v, ok := f.dirs.Load(key); ok {
+		rd := v.(rememberedDir)
+		listArgs.KnownDir = rd.obj
+		listArgs.KnownStorageID = rd.storageID
+		wasKnown = true
 	}
-	if storage != nil {
-		// A directory this Fs already resolved is listed directly via op.ListIn
-		// without an extra op.GetUnwrap / driver.Get round-trip.
-		v, known := f.dirs.Load(key)
-		wasKnown := known
-		if !known {
-			obj, gerr := olfs.Get(ctx, full, &olfs.GetArgs{NoLog: true})
-			if gerr != nil {
-				if isNotFound(gerr) {
-					return nil, fs.ErrorDirNotFound
-				}
-				return nil, gerr
-			}
-			if !obj.IsDir() {
-				return nil, fs.ErrorIsFile
-			}
-			f.rememberDir(full, obj)
-			v = obj
-		}
-		// Fresh from the drive, as every rclone backend lists (caching is the VFS
-		// layer's business, above the Fs): op's dir cache lives for the storage's
-		// cache expiration and doesn't see what other processes wrote meanwhile, so
-		// a cfs volume over this Fs would miss another node's new lease files and
-		// log segments.
-		objs, err = op.ListIn(ctx, storage, model.UnwrapObjName(v.(model.Obj)), actualDir, model.ListArgs{Refresh: true})
-		if err != nil && isNotFound(err) {
-			f.forgetDir(full)
-			if wasKnown {
-				// The directory may have been removed and recreated externally
-				// with a new ID; resolve once afresh before reporting not found.
-				if obj, gerr := olfs.Get(ctx, full, &olfs.GetArgs{NoLog: true}); gerr == nil && obj.IsDir() {
-					f.rememberDir(full, obj)
-					objs, err = op.ListIn(ctx, storage, model.UnwrapObjName(obj), actualDir, model.ListArgs{Refresh: true})
-				}
-			}
-		}
-	} else {
-		objs, err = olfs.List(ctx, full, &olfs.ListArgs{NoLog: true, Refresh: true})
+	// Fresh from the drive, as every rclone backend lists (caching is the VFS
+	// layer's business, above the Fs): op's dir cache lives for the storage's
+	// cache expiration and doesn't see what other processes wrote meanwhile, so
+	// a cfs volume over this Fs would miss another node's new lease files and
+	// log segments. Going through olfs.List preserves virtual mount entries,
+	// ReqPath, and readability filters while KnownDir avoids a redundant Get.
+	objs, err := olfs.List(ctx, full, listArgs)
+	if err != nil && isNotFound(err) && wasKnown {
+		f.forgetDir(full)
+		storageID = 0
+		objs, err = olfs.List(ctx, full, &olfs.ListArgs{NoLog: true, Refresh: true, StorageID: &storageID})
 	}
 	if err != nil {
 		if isNotFound(err) {
@@ -158,17 +134,18 @@ func (f *Fs) List(ctx context.Context, dir string) (fs.DirEntries, error) {
 			f.forgetDir(full)
 			return nil, fs.ErrorDirNotFound
 		}
+		if errors.Is(err, errs.NotFolder) {
+			return nil, fs.ErrorIsFile
+		}
 		return nil, err
 	}
 	entries := make(fs.DirEntries, 0, len(objs))
 	for _, obj := range objs {
 		remote := stdpath.Join(dir, obj.GetName())
 		if obj.IsDir() {
-			if storage != nil {
+			if storageID != 0 {
 				childFull := stdpath.Join(full, obj.GetName())
-				if !f.isGone(childFull, obj) {
-					f.rememberDir(childFull, model.UnwrapObjName(obj))
-				}
+				f.rememberDir(childFull, storageID, obj)
 			}
 			entries = append(entries, fs.NewDir(remote, obj.ModTime()))
 			continue
@@ -184,7 +161,7 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 		obj model.Obj
 		err error
 	)
-	if storage, actualPath, serr := op.GetStorageAndActualPath(full); serr == nil {
+	if storage, actualPath, serr := op.GetStorageAndActualPath(full); serr == nil && actualPath != "/" {
 		obj, err = op.GetFile(ctx, storage, actualPath)
 	} else {
 		obj, err = olfs.Get(ctx, full, &olfs.GetArgs{NoLog: true})
@@ -211,21 +188,28 @@ func (f *Fs) newObject(remote string, obj model.Obj) *Object {
 	}
 }
 
-// rememberDir records dir for Put. Virtual objects (a mount point seen from
-// its parent) carry no driver ID, so they can't be a Put parent; nor can a
-// directory this Fs removed that a cache or the drive still shows.
-func (f *Fs) rememberDir(full string, obj model.Obj) {
-	if !obj.IsDir() || model.ObjHasMask(obj, model.Virtual) || f.isGone(full, obj) {
+// rememberDir records dir for Put and List. Virtual objects (a mount point
+// seen from its parent) carry no driver ID, so they can't be a Put/List parent;
+// nor can a directory this Fs removed that a cache or the drive still shows.
+func (f *Fs) rememberDir(full string, storageID uint, obj model.Obj) {
+	if !obj.IsDir() || model.ObjHasMask(obj, model.Virtual) || storageID == 0 || f.isGone(full, obj) {
 		return
 	}
-	f.dirs.Store(utils.FixAndCleanPath(full), model.UnwrapObjName(obj))
+	f.dirs.Store(utils.FixAndCleanPath(full), rememberedDir{
+		obj:       model.UnwrapObjName(obj),
+		storageID: storageID,
+	})
 }
 
 // buryDir records that dir, which forgetDir returned for full, is no longer
-// there.
+// there, and evicts any concurrent List re-insertion of the same dead ID.
 func (f *Fs) buryDir(full string, dir model.Obj) {
 	if dir != nil && dir.GetID() != "" {
-		f.gone.Store(utils.FixAndCleanPath(full), dir.GetID())
+		key := utils.FixAndCleanPath(full)
+		f.gone.Store(key, dir.GetID())
+		if v, ok := f.dirs.Load(key); ok && v.(rememberedDir).obj.GetID() == dir.GetID() {
+			f.dirs.Delete(key)
+		}
 	}
 }
 
@@ -250,7 +234,7 @@ func (f *Fs) forgetDir(full string) model.Obj {
 	f.dirs.Range(func(k, v any) bool {
 		if p := k.(string); within(p, full) {
 			if p == full {
-				dir = v.(model.Obj)
+				dir = v.(rememberedDir).obj
 			}
 			f.dirs.Delete(k)
 		}
@@ -356,13 +340,17 @@ func (f *Fs) put(ctx context.Context, in io.Reader, src fs.ObjectInfo, exists bo
 	// hashless placeholder in the dir cache.
 	known := file.GetHash()
 	if !exists {
-		if parent, err := f.ensureDir(ctx, dir); err == nil {
+		if parent, err := f.ensureDirFor(ctx, dir, storage, actualDir); err == nil {
 			defer func() {
 				if err := file.Close(); err != nil {
 					fs.Logf(f, "close upload stream: %v", err)
 				}
 			}()
 			if err := op.PutInDir(ctx, storage, parent, actualDir, file, nil); err != nil {
+				// An upload that failed after landing on the drive would leave op's
+				// dirCache stale without the new file, causing a retry's NewObject
+				// lookup to miss and duplicate it on drives like 115.
+				op.Cache.DeleteDirectory(storage, utils.FixAndCleanPath(actualDir))
 				// The directory may be what failed (removed behind this
 				// Fs's back): the next Put resolves it afresh, and if it is
 				// gone, not to the same one.
@@ -401,21 +389,32 @@ func (f *Fs) put(ctx context.Context, in io.Reader, src fs.ObjectInfo, exists bo
 // times more, every one a rate-limit slot on drives like 115.
 func (f *Fs) ensureDir(ctx context.Context, full string) (model.Obj, error) {
 	key := utils.FixAndCleanPath(full)
-	if v, ok := f.dirs.Load(key); ok {
-		return v.(model.Obj), nil
-	}
-	f.dirMu.Lock()
-	defer f.dirMu.Unlock()
-	return f.ensureDirLocked(ctx, key)
-}
-
-func (f *Fs) ensureDirLocked(ctx context.Context, key string) (model.Obj, error) {
-	if v, ok := f.dirs.Load(key); ok {
-		return v.(model.Obj), nil
-	}
 	storage, actualDir, err := op.GetStorageAndActualPath(key)
 	if err != nil {
 		return nil, errors.WithMessage(err, "failed get storage")
+	}
+	return f.ensureDirFor(ctx, key, storage, actualDir)
+}
+
+func (f *Fs) ensureDirFor(ctx context.Context, full string, storage driver.Driver, actualDir string) (model.Obj, error) {
+	key := utils.FixAndCleanPath(full)
+	wantID := storage.GetStorage().ID
+	if v, ok := f.dirs.Load(key); ok {
+		if rd := v.(rememberedDir); rd.storageID == wantID {
+			return rd.obj, nil
+		}
+	}
+	f.dirMu.Lock()
+	defer f.dirMu.Unlock()
+	return f.ensureDirLocked(ctx, key, storage, actualDir)
+}
+
+func (f *Fs) ensureDirLocked(ctx context.Context, key string, storage driver.Driver, actualDir string) (model.Obj, error) {
+	wantID := storage.GetStorage().ID
+	if v, ok := f.dirs.Load(key); ok {
+		if rd := v.(rememberedDir); rd.storageID == wantID {
+			return rd.obj, nil
+		}
 	}
 	obj, ok, err := f.makeInParent(ctx, storage, key, actualDir)
 	if err != nil && (errors.Is(err, errs.NotFolder) || errors.Is(err, errs.PermissionDenied) || ctx.Err() != nil) {
@@ -437,7 +436,7 @@ func (f *Fs) ensureDirLocked(ctx context.Context, key string) (model.Obj, error)
 		// gives it the same ID.
 		f.gone.Delete(key)
 	}
-	f.rememberDir(key, obj)
+	f.rememberDir(key, wantID, obj)
 	return obj, nil
 }
 
@@ -453,7 +452,7 @@ func (f *Fs) makeInParent(ctx context.Context, storage driver.Driver, key, actua
 	if err != nil || parentStorage.GetStorage() != storage.GetStorage() {
 		return nil, false, nil
 	}
-	parent, err := f.ensureDirLocked(ctx, parentKey)
+	parent, err := f.ensureDirLocked(ctx, parentKey, storage, parentActual)
 	if err != nil {
 		return nil, true, err
 	}
