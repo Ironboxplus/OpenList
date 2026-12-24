@@ -71,10 +71,11 @@ func TestServeHTTPClosesSelectedRangeBody(t *testing.T) {
 		rangeValue string
 		wantStatus int
 		wantEvents []string
+		wantCounts []int
 	}{
-		{name: "full", method: http.MethodGet, wantStatus: http.StatusOK, wantEvents: []string{"open:0", "close:0"}},
-		{name: "single range", method: http.MethodGet, rangeValue: "bytes=1-1", wantStatus: http.StatusPartialContent, wantEvents: []string{"open:1", "close:1"}},
-		{name: "head", method: http.MethodHead, wantStatus: http.StatusOK, wantEvents: []string{"open:0", "close:0"}},
+		{name: "full", method: http.MethodGet, wantStatus: http.StatusOK, wantEvents: []string{"open:0", "close:0"}, wantCounts: []int{1}},
+		{name: "single range", method: http.MethodGet, rangeValue: "bytes=1-1", wantStatus: http.StatusPartialContent, wantEvents: []string{"open:1", "close:1"}, wantCounts: []int{1}},
+		{name: "head", method: http.MethodHead, wantStatus: http.StatusOK, wantEvents: nil, wantCounts: nil},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -91,9 +92,56 @@ func TestServeHTTPClosesSelectedRangeBody(t *testing.T) {
 			if recorder.Code != test.wantStatus {
 				t.Fatalf("status = %d, want %d", recorder.Code, test.wantStatus)
 			}
-			assertRangeLifecycle(t, source, test.wantEvents, []int{1})
+			assertRangeLifecycle(t, source, test.wantEvents, test.wantCounts)
 		})
 	}
+}
+
+func TestServeHTTPHeadDoesNotOpenRangeOrInterrupt(t *testing.T) {
+	// Simulate a multi-part downloader whose Close() returns "interrupted" when
+	// closed with 0 bytes read (as downloader.interrupt() does for 115 Open links).
+	source := newSequentialRangeSource("0123456789")
+	source.closeErr = errors.New("interrupted")
+
+	t.Run("full head", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodHead, "/p/video.mkv", nil)
+		rec := httptest.NewRecorder()
+		if err := ServeHTTP(rec, req, "video.mkv", time.Time{}, 10, source); err != nil {
+			t.Fatalf("HEAD ServeHTTP() error = %v, want nil", err)
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", rec.Code)
+		}
+		if got := rec.Header().Get("Content-Length"); got != "10" {
+			t.Fatalf("Content-Length = %q, want 10", got)
+		}
+		if got := rec.Header().Get("Accept-Ranges"); got != "bytes" {
+			t.Fatalf("Accept-Ranges = %q, want bytes", got)
+		}
+		if rec.Body.Len() != 0 {
+			t.Fatalf("HEAD body len = %d, want 0", rec.Body.Len())
+		}
+		assertRangeLifecycle(t, source, nil, nil)
+	})
+
+	t.Run("ranged head", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodHead, "/p/video.mkv", nil)
+		req.Header.Set("Range", "bytes=2-5")
+		rec := httptest.NewRecorder()
+		if err := ServeHTTP(rec, req, "video.mkv", time.Time{}, 10, source); err != nil {
+			t.Fatalf("ranged HEAD ServeHTTP() error = %v, want nil", err)
+		}
+		if rec.Code != http.StatusPartialContent {
+			t.Fatalf("status = %d, want 206", rec.Code)
+		}
+		if got := rec.Header().Get("Content-Length"); got != "4" {
+			t.Fatalf("Content-Length = %q, want 4", got)
+		}
+		if got := rec.Header().Get("Content-Range"); got != "bytes 2-5/10" {
+			t.Fatalf("Content-Range = %q, want bytes 2-5/10", got)
+		}
+		assertRangeLifecycle(t, source, nil, nil)
+	})
 }
 
 func TestServeHTTPClosesRangeAfterWriteFailure(t *testing.T) {

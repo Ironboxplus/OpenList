@@ -103,6 +103,36 @@ func ServeHTTP(w http.ResponseWriter, r *http.Request, name string, modTime time
 		ranges = nil
 	}
 
+	// HEAD requests only need headers; opening the range reader would start an
+	// upstream download (and trigger downloader.interrupt() -> "interrupted" on
+	// Close when 0 bytes are read, causing HTTP 500 for multi-part range links
+	// such as 115 Open).
+	if r.Method == http.MethodHead {
+		switch {
+		case len(ranges) == 0:
+		case len(ranges) == 1:
+			ra := ranges[0]
+			sendSize = ra.Length
+			code = http.StatusPartialContent
+			w.Header().Set("Content-Range", ra.ContentRange(size))
+		case len(ranges) > 1:
+			sendSize, err = rangesMIMESize(ranges, contentType, size)
+			if err != nil {
+				http.Error(w, http.StatusText(http.StatusRequestedRangeNotSatisfiable), http.StatusRequestedRangeNotSatisfiable)
+				return nil
+			}
+			code = http.StatusPartialContent
+			mw := multipart.NewWriter(io.Discard)
+			w.Header().Set("Content-Type", "multipart/byteranges; boundary="+mw.Boundary())
+		}
+		w.Header().Set("Accept-Ranges", "bytes")
+		if w.Header().Get("Content-Encoding") == "" {
+			w.Header().Set("Content-Length", strconv.FormatInt(sendSize, 10))
+		}
+		w.WriteHeader(code)
+		return nil
+	}
+
 	// 使用请求的Context
 	// 不然从sendContent读不到数据，即使请求断开CopyBuffer也会一直堵塞
 	ctx := r.Context()

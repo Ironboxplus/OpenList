@@ -171,6 +171,11 @@ type WrittenResponseWriter struct {
 	written bool
 }
 
+func (ww *WrittenResponseWriter) WriteHeader(statusCode int) {
+	ww.written = true
+	ww.ResponseWriter.WriteHeader(statusCode)
+}
+
 func (ww *WrittenResponseWriter) Write(p []byte) (int, error) {
 	n, err := ww.ResponseWriter.Write(p)
 	if !ww.written && n > 0 {
