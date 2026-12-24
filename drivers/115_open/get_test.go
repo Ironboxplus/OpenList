@@ -246,7 +246,7 @@ func TestOpen115GetFileSkipsFolderOnlyGetter(t *testing.T) {
 }
 
 func TestListMapsSDKObjectNotFound(t *testing.T) {
-	d := newTestDriver(t, func(w http.ResponseWriter, r *http.Request) {
+	d, _ := newTestOpen115(t, "trash", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/open/ufile/files" {
 			t.Fatalf("unexpected 115 API path: %s", r.URL.Path)
 		}

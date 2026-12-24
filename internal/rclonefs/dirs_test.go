@@ -303,6 +303,8 @@ func TestListRemembersSubdirsAndUsesListIn(t *testing.T) {
 	ctx := noHookCtx(t)
 	d := mountFake(t, "/listmem")
 	d.CloudLike = true
+	d.AddDir("/root")
+	d.AddDir("/root/sub")
 	d.AddDir("/root/sub/deep")
 	d.AddFile("/root/sub/deep/f.txt", "hello")
 	olFs, err := rclonefs.NewFs(ctx, "/listmem/root")
