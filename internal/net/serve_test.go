@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
 )
 
@@ -171,6 +172,40 @@ func TestServeHTTPClosesBodyReturnedWithOpenError(t *testing.T) {
 		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusServiceUnavailable)
 	}
 	assertRangeLifecycle(t, source, []string{"open:0", "close:0"}, []int{1})
+}
+
+func TestServeHTTPMapsTemporaryCapacityAndGenericOpenErrors(t *testing.T) {
+	t.Run("temporary capacity returns 503 with Retry-After", func(t *testing.T) {
+		source := newSequentialRangeSource("abc")
+		source.openErr = errs.TemporaryCapacity
+		request := httptest.NewRequest(http.MethodGet, "/file", nil)
+		request.Header.Set("Range", "bytes=0-1")
+		recorder := httptest.NewRecorder()
+
+		if err := ServeHTTP(recorder, request, "file.txt", time.Time{}, 3, source); err != nil {
+			t.Fatalf("ServeHTTP() error = %v", err)
+		}
+		if recorder.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusServiceUnavailable)
+		}
+		if got := recorder.Header().Get("Retry-After"); got != "1" {
+			t.Fatalf("Retry-After = %q, want %q", got, "1")
+		}
+	})
+
+	t.Run("generic open error returns 500 instead of 416", func(t *testing.T) {
+		source := newSequentialRangeSource("abc")
+		source.openErr = errors.New("upstream connection reset")
+		request := httptest.NewRequest(http.MethodGet, "/file", nil)
+		recorder := httptest.NewRecorder()
+
+		if err := ServeHTTP(recorder, request, "file.txt", time.Time{}, 3, source); err != nil {
+			t.Fatalf("ServeHTTP() error = %v", err)
+		}
+		if recorder.Code != http.StatusInternalServerError {
+			t.Fatalf("status = %d, want %d", recorder.Code, http.StatusInternalServerError)
+		}
+	})
 }
 
 func TestServeHTTPStopsMultipartAfterRangeCloseFailure(t *testing.T) {
