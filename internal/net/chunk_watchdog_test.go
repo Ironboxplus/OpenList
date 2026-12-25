@@ -195,7 +195,7 @@ func TestChunkWatchdogReplacesSlowConnection(t *testing.T) {
 		t.Fatalf("err %v, equal %v", err, bytes.Equal(got, data))
 	}
 	el := time.Since(start)
-	t.Logf("trickling part replaced; done in %s with %d requests", el, atomic.LoadInt64(reqs))
+	t.Logf("trickling part replaced; done in %s with %d requests", el, atomic.LoadInt64(&reqs))
 	if el > 3*time.Second { // trickle alone would take ~25s
 		t.Fatalf("too slow: %s", el)
 	}
