@@ -64,6 +64,37 @@ func (d *Open115) GetAddition() driver.Additional {
 	return &d.Addition
 }
 
+// onTokenRefreshed persists the rotated token pair. 115 Open refresh tokens are
+// single use: once a new one is issued the previous one is rejected, so a lost
+// write would leave the storage broken after a restart.
+//
+// The SDK assigns the response to its own fields before invoking this callback,
+// so an empty refresh token in the response would also clear the value used by
+// the next refresh request. Restore both states from the addition, which keeps
+// the last usable token when the field is missing.
+func (d *Open115) onTokenRefreshed(accessToken, refreshToken string) {
+	d.tokenMu.Lock()
+	if accessToken != "" {
+		d.Addition.AccessToken = accessToken
+	}
+	if refreshToken != "" {
+		d.Addition.RefreshToken = refreshToken
+	}
+	resolvedAccess := d.Addition.AccessToken
+	resolvedRefresh := d.Addition.RefreshToken
+	client := d.client
+	d.tokenMu.Unlock()
+	if client != nil {
+		if accessToken == "" {
+			client.SetAccessToken(resolvedAccess)
+		}
+		if refreshToken == "" {
+			client.SetRefreshToken(resolvedRefresh)
+		}
+	}
+	op.MustSaveDriverStorage(d)
+}
+
 func (d *Open115) Init(ctx context.Context) error {
 	// This client generation can finish an old request after cluster recovery has
 	// replaced the storage. The SDK reports the exact access token used by each
@@ -73,16 +104,13 @@ func (d *Open115) Init(ctx context.Context) error {
 	initAccessToken := d.Addition.AccessToken
 	initRefreshToken := d.Addition.RefreshToken
 	d.tokenMu.Unlock()
+	if initAccessToken == "" && initRefreshToken == "" {
+		return errors.New("access token or refresh token is required")
+	}
 	mount := d.GetStorage().MountPath
 	opts := []sdk.Option{sdk.WithRefreshToken(initRefreshToken),
 		sdk.WithAccessToken(initAccessToken),
-		sdk.WithOnRefreshToken(func(s1, s2 string) {
-			d.tokenMu.Lock()
-			d.Addition.AccessToken = s1
-			d.Addition.RefreshToken = s2
-			d.tokenMu.Unlock()
-			op.MustSaveDriverStorage(d)
-		}),
+		sdk.WithOnRefreshToken(d.onTokenRefreshed),
 		// Only the group's refresher may spend the single-use refresh_token, and
 		// never an ephemeral probe driver (ID == 0) that cannot persist the new pair.
 		sdk.WithRefreshPolicy(func() bool {
@@ -126,6 +154,20 @@ func (d *Open115) Init(ctx context.Context) error {
 		d.client.SetDebug(true)
 	}
 	d.initLimiter()
+	if initAccessToken == "" {
+		// Without an access token the SDK would send an unauthenticated request
+		// first and only then refresh, surfacing a misleading "40100000 参数错误".
+		// Only the cluster refresher (with a persisted storage ID) may spend the
+		// single-use refresh_token.
+		if st := d.GetStorage(); st != nil && st.ID != 0 && op.RefreshAllowed(mount) {
+			if err := d.waitAPI(ctx, "RefreshToken"); err != nil {
+				return err
+			}
+			if _, err := d.client.RefreshToken(ctx); err != nil {
+				return err
+			}
+		}
+	}
 	if err := d.waitAPI(ctx, "UserInfo"); err != nil {
 		return err
 	}
