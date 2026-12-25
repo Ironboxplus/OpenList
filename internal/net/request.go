@@ -516,7 +516,7 @@ func (d *downloader) tryDownloadChunk(params *HttpRequestParams, ch *chunk) (int
 			resp.Body.Close()
 		}
 		log.Warnf("chunk_%d: no response header within %s, retrying on a new connection", ch.id, chunkHeaderTimeout)
-		return 0, &errNeedRetry{err: errChunkStalled}
+		return 0, &errNeedRetry{errChunkStalled}
 	}
 	if err != nil {
 		statusCode, ok := errs.UnwrapOrSelf(err).(HttpStatusCodeError)
@@ -597,6 +597,9 @@ func (d *downloader) tryDownloadChunk(params *HttpRequestParams, ch *chunk) (int
 	}
 
 	defer resp.Body.Close()
+	if wd != nil {
+		wd.reset(chunkIdleTimeout)
+	}
 	//only check file size on the first task
 	if ch.id == 0 {
 		err = d.checkTotalBytes(resp)
@@ -607,7 +610,6 @@ func (d *downloader) tryDownloadChunk(params *HttpRequestParams, ch *chunk) (int
 	_ = d.sendChunkTask(true)
 	var body io.Reader = resp.Body
 	if wd != nil {
-		wd.reset(chunkIdleTimeout)
 		body = &watchdogReader{r: resp.Body, w: wd}
 	}
 	n, err := utils.CopyWithBuffer(ch.buf, body)

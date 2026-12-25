@@ -24,6 +24,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"sync/atomic"
@@ -42,14 +43,14 @@ func firstEnv(names ...string) string {
 }
 
 func envDuration(def time.Duration, names ...string) time.Duration {
-	if v, err := strconv.ParseFloat(firstEnv(names...), 64); err == nil && v >= 0 {
+	if v, err := strconv.ParseFloat(firstEnv(names...), 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
 		return time.Duration(v * float64(time.Second))
 	}
 	return def
 }
 
 func envFloat(def float64, names ...string) float64 {
-	if v, err := strconv.ParseFloat(firstEnv(names...), 64); err == nil && v >= 0 {
+	if v, err := strconv.ParseFloat(firstEnv(names...), 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 {
 		return v
 	}
 	return def

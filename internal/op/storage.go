@@ -428,13 +428,6 @@ const (
 	storageSaveBaseDelay = 200 * time.Millisecond
 )
 
-func isTransientDBError(err error) bool {
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "database is locked") ||
-		strings.Contains(msg, "sqlite_busy") ||
-		strings.Contains(msg, "database table is locked")
-}
-
 func updateStorageWithRetry(storage *model.Storage) error {
 	var err error
 	delay := storageSaveBaseDelay
@@ -442,7 +435,7 @@ func updateStorageWithRetry(storage *model.Storage) error {
 		if err = db.UpdateStorage(storage); err == nil {
 			return nil
 		}
-		if !isTransientDBError(err) {
+		if !errs.IsDatabaseBusy(err) {
 			return err
 		}
 		if attempt < storageSaveAttempts-1 {
