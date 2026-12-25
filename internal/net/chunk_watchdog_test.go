@@ -59,17 +59,19 @@ func setWatchdog(t *testing.T, header, idle, window time.Duration, minBps float6
 	t.Cleanup(func() { chunkHeaderTimeout, chunkIdleTimeout, chunkRateWindow, chunkMinBitsPerSec = h, i, w, m })
 }
 
-func watchdogTestClient(ctx context.Context, p *HttpRequestParams) (*http.Response, error) {
-	req, _ := http.NewRequestWithContext(ctx, "GET", p.URL, nil)
-	req.Header = http_range.ApplyRangeToHttpHeader(p.Range, http.Header{})
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return resp, err
+func watchdogTestClient(hc *http.Client) HttpRequestFunc {
+	return func(ctx context.Context, p *HttpRequestParams) (*http.Response, error) {
+		req, _ := http.NewRequestWithContext(ctx, "GET", p.URL, nil)
+		req.Header = http_range.ApplyRangeToHttpHeader(p.Range, http.Header{})
+		resp, err := hc.Do(req)
+		if err != nil {
+			return resp, err
+		}
+		if resp.StatusCode >= 400 {
+			return resp, fmt.Errorf("status %d", resp.StatusCode)
+		}
+		return resp, nil
 	}
-	if resp.StatusCode >= 400 {
-		return resp, fmt.Errorf("status %d", resp.StatusCode)
-	}
-	return resp, nil
 }
 
 func TestChunkWatchdogRecoversFromHangs(t *testing.T) {
@@ -82,7 +84,7 @@ func TestChunkWatchdogRecoversFromHangs(t *testing.T) {
 	// part 0 header stall, part 3 and 7 body stall (first attempt only)
 	srv, reqs := stallServer(t, data, map[int64]bool{3 * part: true, 7 * part: true}, map[int64]bool{0: true})
 	defer srv.Close()
-	d := NewDownloader(func(d *Downloader) { d.Concurrency = 4; d.PartSize = part; d.HttpClient = watchdogTestClient })
+	d := NewDownloader(func(d *Downloader) { d.Concurrency = 4; d.PartSize = part; d.HttpClient = watchdogTestClient(srv.Client()) })
 	start := time.Now()
 	rc, err := d.Download(context.Background(), &HttpRequestParams{URL: srv.URL, Range: http_range.Range{Start: 0, Length: int64(len(data))}, Size: int64(len(data))})
 	if err != nil {
@@ -125,9 +127,10 @@ func TestChunkWatchdogNoFalsePositive(t *testing.T) {
 	}))
 	defer srv.Close()
 	var reqs int64
+	baseClient := watchdogTestClient(srv.Client())
 	cl := func(ctx context.Context, p *HttpRequestParams) (*http.Response, error) {
 		atomic.AddInt64(&reqs, 1)
-		return watchdogTestClient(ctx, p)
+		return baseClient(ctx, p)
 	}
 	d := NewDownloader(func(d *Downloader) { d.Concurrency = 2; d.PartSize = 100 * 1024; d.HttpClient = cl })
 	rc, err := d.Download(context.Background(), &HttpRequestParams{URL: srv.URL, Range: http_range.Range{Start: 0, Length: int64(len(data))}, Size: int64(len(data))})
@@ -183,7 +186,7 @@ func TestChunkWatchdogReplacesSlowConnection(t *testing.T) {
 		_, _ = w.Write(body)
 	}))
 	defer srv.Close()
-	d := NewDownloader(func(d *Downloader) { d.Concurrency = 4; d.PartSize = part; d.HttpClient = watchdogTestClient })
+	d := NewDownloader(func(d *Downloader) { d.Concurrency = 4; d.PartSize = part; d.HttpClient = watchdogTestClient(srv.Client()) })
 	start := time.Now()
 	rc, err := d.Download(context.Background(), &HttpRequestParams{URL: srv.URL, Range: http_range.Range{Start: 0, Length: int64(len(data))}, Size: int64(len(data))})
 	if err != nil {
@@ -218,7 +221,7 @@ func TestChunkWatchdogDisabledByDefault(t *testing.T) {
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
-	d := NewDownloader(func(d *Downloader) { d.Concurrency = 2; d.PartSize = part; d.HttpClient = watchdogTestClient })
+	d := NewDownloader(func(d *Downloader) { d.Concurrency = 2; d.PartSize = part; d.HttpClient = watchdogTestClient(srv.Client()) })
 	rc, err := d.Download(ctx, &HttpRequestParams{URL: srv.URL, Range: http_range.Range{Start: 0, Length: int64(len(data))}, Size: int64(len(data))})
 	if err == nil {
 		_, _ = io.ReadAll(rc)
